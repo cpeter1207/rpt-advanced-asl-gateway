@@ -1,0 +1,45 @@
+[workspace]
+members = ["rust/gateway-pcm", "rust/station-ipc"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "GPL-2.0-or-later"
+rust-version = "1.88"
+version = "0.1.0-alpha1"
+
+[package]
+name = "rpt-advanced-asl-gateway"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+nix = { version = "0.26", default-features = false, features = ["user"] }
+crossbeam-queue = "0.3.12"
+libloading = "0.8"
+rptadv-jitter-client.workspace = true
+url = "2"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+webpki-roots = "=0.26.11"
+rptadv-json.workspace = true
+rptadv-gateway-pcm = { path = "rust/gateway-pcm" }
+rptadv-station-ipc = { path = "rust/station-ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", default-features = false, features = ["serde", "v4"] }
+zeroize = "1"
+
+[workspace.dependencies]
+rptadv-json = { git = "https://github.com/cpeter1207/rpt_advanced.git", rev = "c70fe2c3cd76a7dc6b945f9b463bb51b24dee1b4" }
+rptadv-jitter-client = { git = "https://github.com/cpeter1207/rpt_advanced.git", rev = "c70fe2c3cd76a7dc6b945f9b463bb51b24dee1b4" }
+
+[dev-dependencies]
+rustix = { version = "1", features = ["net", "process"] }
+
+[build-dependencies]
+bindgen = "0.72.1"

@@ -1,0 +1,17 @@
+[package]
+name = "rptadv-gateway-pcm"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+rtrb = "0.3.2"
+rustix = { version = "1", features = ["net", "time"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["time"] }
+uuid = { version = "1", default-features = false }
+
+[dev-dependencies]
+rustix = { version = "1", features = ["process"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt", "time"] }

@@ -1,0 +1,13 @@
+[Unit]
+Description=RPT Advanced AllStarLink outbound call endpoint
+
+[Socket]
+ListenStream=/run/rpt-advanced-asl-dial.sock
+SocketUser=rpt-advanced
+SocketMode=0600
+Accept=yes
+MaxConnections=16
+Backlog=16
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=96
+RemoveOnStop=yes

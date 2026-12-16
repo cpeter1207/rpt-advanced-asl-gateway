@@ -1,0 +1,7 @@
+rpt-advanced-asl-gateway (0.1.0~alpha1-1) trixie; urgency=medium
+
+  * Stage the AllStarLink listener, HTTPS registrar and disabled socket.
+  * Require a fresh station grant for each incoming or outbound PCM call.
+  * Reuse the IAX2, codec and jitter providers from the signed archive.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Tue, 15 Dec 2026 22:40:00 +0000
