@@ -1,0 +1,13 @@
+[Unit]
+Description=RPT Advanced AllStarLink control endpoint
+
+[Socket]
+ListenStream=/run/rpt-advanced-asl-gateway.sock
+SocketUser=rpt-advanced
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+Backlog=1
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=6
+RemoveOnStop=yes

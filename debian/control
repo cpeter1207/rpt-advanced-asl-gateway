@@ -1,0 +1,32 @@
+Source: rpt-advanced-asl-gateway
+Section: hamradio
+Priority: optional
+Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), libclang-dev,
+ librptadv-iax2-client-dev (>= 0.1.0~alpha16) <!pkg.rpt-advanced-asl-gateway.sdk>,
+ librptadv-codec-dev (>= 0.1.0~alpha2) <!pkg.rpt-advanced-asl-gateway.sdk>,
+ python3 <!nocheck>,
+ librptadv-jitter-adapter1 (>= 0.1.0~alpha30-1) <!nocheck !pkg.rpt-advanced-asl-gateway.sdk>
+Standards-Version: 4.7.2
+Homepage: https://github.com/cpeter1207/rpt-advanced-asl-gateway
+Rules-Requires-Root: no
+
+Package: rpt-advanced-asl-gateway
+Architecture: amd64 arm64
+Depends: ${misc:Depends}, ${shlibs:Depends},
+ librptadv-jitter-adapter1 (>= 0.1.0~alpha30-1),
+ librptadv-iax2-client2 (>= 0.1.0~alpha16),
+ librptadv-codec-g7111 (>= 0.1.0~alpha2),
+ librptadv-codec-pcm1 (>= 0.1.0~alpha2),
+ librptadv-codec-gsm1 (>= 0.1.0~alpha2),
+ librptadv-codec-speex1 (>= 0.1.0~alpha2),
+ librptadv-codec-opus1 (>= 0.1.0~alpha2),
+ librptadv-codec-ffmpeg1 (>= 0.1.0~alpha2),
+ librptadv-codec-bcg7291 (>= 0.1.0~alpha2),
+ librptadv-codec-ilbc1 (>= 0.1.0~alpha2),
+ librptadv-codec-spandsp1 (>= 0.1.0~alpha2),
+ librptadv-codec-dialogic1 (>= 0.1.0~alpha2)
+Description: supervised RPT Advanced AllStarLink listener and registrar
+ A station-authenticated Unix stream controls one IAX2 listener and its
+ optional HTTPS registration. The worker and socket are installed inactive.
+ The station selects accounts and authorizes each media endpoint.
