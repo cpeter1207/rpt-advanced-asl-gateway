@@ -5,6 +5,7 @@ mod events;
 mod lease;
 pub use lease::Lease;
 mod scheduled;
+mod sdk;
 pub use scheduled::{ScheduledReceiver, ScheduledSender, Submission};
 mod transfer;
 pub use events::{Event, Events, Kind};

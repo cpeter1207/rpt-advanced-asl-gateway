@@ -16,7 +16,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn encode(self) -> [u8; 3] {
+    pub(super) fn encode(self) -> [u8; 3] {
         match self {
             Self::Audio(ok) => [0, 0, ok as u8],
             Self::Digit(symbol) => [1, 0, symbol],
@@ -24,7 +24,7 @@ impl Kind {
             Self::Key(on) => [3, 0, on as u8],
         }
     }
-    fn decode(bytes: &[u8], downlink: bool) -> Option<Self> {
+    pub(super) fn decode(bytes: &[u8], downlink: bool) -> Option<Self> {
         match *bytes {
             [1, 0, d @ (b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#')] => Some(Self::Digit(d)),
             [0, 0, x @ 0..=1] if !downlink => Some(Self::Audio(x == 1)),

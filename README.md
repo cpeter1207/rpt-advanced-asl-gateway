@@ -352,6 +352,26 @@ blocks. Drop both ends and obtain a new station decision, fresh endpoint
 identity and acknowledgment on a new connection before reconnecting.
 Never carry over a worker incarnation across restarts.
 
+## Released station PCM interface
+
+Install the passive runtime package `librptadv-gateway-pcm1` on a station
+that uses the shared transport. It provides SONAME
+`librptadv_gateway_pcm.so.1`. The matching
+`librptadv-gateway-pcm-dev` contains `rptadv_gateway_pcm_v1.h` and the
+unversioned linker name. A local consumer loads the runtime library, calls
+`rptadv_gateway_pcm_v1`, checks the returned table size and uses only
+the functions in that version. Keep the library loaded until the two
+owners have stopped and all their handles have been released.
+
+The station control owner offers and confirms the authorized descriptor
+before opening any negotiated events or scheduled queues. Only the
+transport owner calls the nonblocking pump; callbacks use their separate
+audio handles with the caller's existing monotonic time. A terminal
+pump error ends the attachment. No activation, radio policy or additional
+routing is granted by installing the library or by receiving a remote
+key notification. The wire protocol and default audio-only profile are
+unchanged.
+
 ## Building and testing
 
 Use Debian 13, Rust 1.88 and the development packages in `debian/control`.
