@@ -1,0 +1,13 @@
+[package]
+name = "rptadv-gateway-pcm-sdk"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+libloading = "=0.8.9"
+
+[build-dependencies]
+bindgen = "=0.72.1"

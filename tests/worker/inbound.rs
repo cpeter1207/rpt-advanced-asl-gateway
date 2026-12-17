@@ -269,9 +269,14 @@ async fn calls(grouped: bool) {
         start_account("ulaw", None, 0)
     };
     let mut live: Vec<Live> = Vec::new();
+    let mut first_text: Option<UnixStream> = None;
     for sequence in 1..=2 {
         let endpoint = Uuid::new_v4();
-        command(&mut control, shared(&grant, sequence, endpoint));
+        let mut listen = shared(&grant, sequence, endpoint);
+        if sequence == 1 {
+            listen["op"]["listen"]["text"] = json!("asl-v1");
+        }
+        command(&mut control, listen);
         let mut receipt = json!({"grant":grant,"endpoint":endpoint,"sequence":sequence,"state":"listening","lease":"shared"});
         if grouped {
             receipt["ticket"] = json!(43);
@@ -310,6 +315,21 @@ async fn calls(grouped: bool) {
         assert_eq!(receive(&mut control), challenge);
         if let Some(first) = live.first_mut() {
             first.completion().await;
+            let text = first_text.as_mut().unwrap();
+            let receipt_deadline = now_ns() + 190_000_000;
+            let mut op = json!({"endpoint":first.endpoint,"sequence":first.sequence,"send":{"token":1,"expires":now_ns()+1_000_000_000,"offset":0,"length":9,"bytes_b64":"IU5FV0tFWTEh"}});
+            loop {
+                assert!(now_ns() < receipt_deadline, "other admission stalled text");
+                command(text, json!({"grant":grant,"op":{"text":op}}));
+                let receipt = receive(text);
+                assert_eq!(receipt["state"], "text");
+                if let Some(sent) = receipt.get("sent") {
+                    assert_eq!(*sent, json!({"token":1,"accepted":true}));
+                    break;
+                }
+                op.as_object_mut().unwrap().remove("send");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         }
         challenge["state"] = json!("allow");
         command(&mut control, challenge);
@@ -319,6 +339,9 @@ async fn calls(grouped: bool) {
         receipt["rate"] = json!(8000);
         receipt["events"] = json!("asl-v2");
         receipt["origin_ns"] = json!(answer["origin_ns"].as_u64().unwrap());
+        if sequence == 1 {
+            receipt["text"] = json!("asl-v1");
+        }
         assert_eq!(answer, receipt);
         let attachment = Grant {
             station: serde_json::from_value(grant["station"].clone()).unwrap(),
@@ -331,6 +354,13 @@ async fn calls(grouped: bool) {
             uplink: 0,
         };
         let offer = attachment.offer(&control).unwrap();
+        if sequence == 1 {
+            use std::os::fd::AsFd;
+            let (text, remote) = UnixStream::pair().unwrap();
+            text.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            rptadv_gateway_pcm::offer_descriptor(&control, b'T', remote.as_fd()).unwrap();
+            first_text = Some(text);
+        }
         receipt["state"] = json!("attached");
         assert_eq!(receive(&mut control), receipt);
         let (mut owner, audio) = offer.confirm().unwrap();

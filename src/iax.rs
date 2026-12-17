@@ -1801,3 +1801,6 @@ pub(crate) mod tests {
         );
     }
 }
+
+/// Bounded, opaque AllStarLink text transport.
+pub mod text;

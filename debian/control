@@ -30,3 +30,18 @@ Description: supervised RPT Advanced AllStarLink listener and registrar
  A station-authenticated Unix stream controls one IAX2 listener and its
  optional HTTPS registration. The worker and socket are installed inactive.
  The station selects accounts and authorizes each media endpoint.
+
+Package: librptadv-gateway-pcm1
+Section: libs
+Architecture: amd64 arm64
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: versioned station-side RPT Advanced gateway audio transport
+ Bounded local PCM, scheduled spans, and event exchange for a station's
+ authenticated gateway endpoint. This library does not start a daemon.
+
+Package: librptadv-gateway-pcm-dev
+Section: libdevel
+Architecture: amd64 arm64
+Depends: ${misc:Depends}, librptadv-gateway-pcm1 (= ${binary:Version})
+Description: development interface for RPT Advanced gateway audio transport
+ Header and linker name for the versioned station-side gateway PCM library.

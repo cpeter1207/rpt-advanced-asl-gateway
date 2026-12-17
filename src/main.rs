@@ -4,6 +4,7 @@ mod dial;
 mod group;
 mod inbound;
 mod selection;
+mod sideband;
 
 use nix::unistd::User;
 use rpt_advanced_asl_gateway::{

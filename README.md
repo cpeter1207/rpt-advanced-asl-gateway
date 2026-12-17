@@ -291,6 +291,42 @@ admission replies. The challenge and both successful receipts also bind
 the local `port_id`. Resolve that key only against the exact committed
 station table. The caller never selects its own local policy.
 
+## Optional AllStarLink peer text
+
+For a scheduled call that needs the existing AllStarLink text protocol,
+include `"text":"asl-v1"` in the dial or listen request. Require the
+same value on both the answered and attached receipts. An audio-only
+or ordinary event client need not negotiate this profile.
+
+After the PCM descriptor, and before waiting for the attached receipt,
+pass one end of a Unix STREAM socketpair with ancillary marker `T`.
+The worker verifies that stream has the same UID and PID as the authenticated
+station control peer. The attached receipt acknowledges both descriptors.
+On this independent framed channel exchange `op.text` with the exact grant,
+endpoint and sequence. No second hello is needed. Closing this channel
+retires only its admitted call, not the group. A
+station-to-peer `send` fragment includes a nonzero monotonically
+increasing `token`, exclusive monotonic `expires` in nanoseconds,
+zero-based byte `offset`, original decoded byte `length` and
+`bytes_b64` (standard padded Base64). One native message is at most
+65,507 decoded bytes; one fragment is at most 4096, keeping the overall
+control frame within the existing 8192-byte limit. Fragments are strictly
+contiguous. The worker neither interprets nor rewrites text. The same
+token may not be sent again after a lost result.
+
+A `text` receipt confirms only the fragment or poll operation. A
+`refused` receipt is not a native send success. The optional
+`sent:{token,accepted}` reports the exact native disposition once;
+expiry before native dispatch is reported as not accepted. Poll without
+`send` to collect it. Set `receive:true` to ask for at most one queued
+peer text fragment in `received`, with the same fragment shape but a
+worker-owned token. Omit it when there is no receive credit; the worker
+does not advance live inbound text. Partial assembly, retained text,
+and native receipts are bounded per admitted call and stay separate
+from PCM, DTMF and radio key observation. Control loss or withdrawal
+retires the queue; overflow must not silently erase an unexpired
+link-control message. No text enables local transmitter policy.
+
 ## Shared gateway PCM protocol v1
 
 `rust/gateway-pcm` supplies both ends for a single admitted source.
@@ -352,6 +388,74 @@ blocks. Drop both ends and obtain a new station decision, fresh endpoint
 identity and acknowledgment on a new connection before reconnecting.
 Never carry over a worker incarnation across restarts.
 
+## Released station PCM interface
+
+Install the passive runtime package `librptadv-gateway-pcm1` on a station
+that uses the shared transport. It provides SONAME
+`librptadv_gateway_pcm.so.1`. The matching
+`librptadv-gateway-pcm-dev` contains `rptadv_gateway_pcm_v1.h` and the
+unversioned linker name. A local consumer loads the runtime library, calls
+`rptadv_gateway_pcm_v1`, checks the returned table size and uses only
+the functions in that version. Keep the library loaded until the two
+owners have stopped and all their handles have been released.
+
+The station control owner offers and confirms the authorized descriptor
+before opening any negotiated events or scheduled queues. Only the
+transport owner calls the nonblocking pump; callbacks use their separate
+audio handles with the caller's existing monotonic time. A terminal
+pump error ends the attachment. No activation, radio policy or additional
+routing is granted by installing the library or by receiving a remote
+key notification. The wire protocol and default audio-only profile are
+unchanged.
+
+## Shared worker and station boundary
+
+AllStarLink, EchoLink, WebRTC and phone workers use the same endpoint
+transport. A control owner authenticates the local peer, negotiates the
+capabilities and binds one grant to the immutable station and worker
+incarnations, endpoint UUID, generation, sample origins and mono rate.
+Provider-specific authentication, account selection, registration,
+network packetization, codecs, jitter and admission stay outside this
+boundary.
+
+One station control owner offers one descriptor and confirms its exact
+acknowledgment; one worker control owner accepts that offer. The worker
+can retry only when no control marker was consumed. A failure after
+consuming the marker may not be retried as the same transfer. The
+worker ABI distinguishes refusal after complete authenticated Attach for
+an exact grant (-2) from
+terminal descriptor, credential, framing or I/O failure (-1). The latter
+must not be treated as routine refusal of only this grant. The caller
+keeps its borrowed control socket. Each local side
+owns a transport pump and a separate callback handle. The pump owns all
+socket I/O; callbacks neither wait nor allocate. The new worker entry
+points append to the existing sized ABI table without changing the
+prefix, exported symbol, wire format or SONAME. Consumers require a
+table at least through their last required slot rather than exact total
+size. Use the original table slots for leases, events, PCM and scheduling.
+
+PCM carries timed mono samples in both directions with an exact source
+position, negotiated rate and original exclusive monotonic deadline.
+Do not replace an expired or missing record with a freshly timestamped
+one; absence, explicit silence, scheduled reset and end are distinct.
+Renewal extends only the same authenticated generation and never
+refreshes already queued work. Loss, withdrawal, expiry or a worker
+incarnation change invalidates that attachment. Lease deadline zero
+means revoked; retire the two handles and require a fresh acknowledgment
+for reconnect. Queue overflow stays bounded and does not move the source
+clock to hide a gap.
+
+Events are optional, bounded and independently timestamped. They are not
+samples and do not advance PCM positions. Preserve DTMF and its exact
+receipts and remote-key edges, but do not treat those edges as local PTT.
+Local COS, CTCSS and VAD remain distinct source-tagged observations
+within the controller; the crosspoint receives only already eligible
+audio and current source-tagged signaling. Existing controller admission,
+private reply, mix-minus, DSP, transmitter interlocks and PTT policy stay
+outside this ABI. Only an already authorized PTT demand may reach a
+transmitter output. Adding application-level signal fields or widening
+routing is not part of this transport change.
+
 ## Building and testing
 
 Use Debian 13, Rust 1.88 and the development packages in `debian/control`.
@@ -366,3 +470,13 @@ For direct Cargo tests set `RPT_ADVANCED_LIBDIR` to the multiarch
 loopback. Tests use synthetic accounts and released network providers.
 Package tests rerun control cases against the extracted binary and check
 that both sockets remain inactive by default.
+
+### Shared Rust PCM consumer SDK
+
+All protocol hosts use the repository's `rptadv-gateway-pcm-sdk` Cargo
+package. Pin it to the same reviewed release as the installed gateway PCM
+package. This client dynamically opens the existing `librptadv_gateway_pcm.so.1`;
+it does not link a second implementation. The v1 C header is the only ABI
+definition. Use `RPTADV_GATEWAY_PCM_INCLUDE` to build against a specific
+installed dev-package header; the default is the same checkout's public header.
+The serial callback scheduler is host-only and uses this same SDK clock.
