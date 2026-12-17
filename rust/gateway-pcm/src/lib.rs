@@ -1,10 +1,9 @@
 //! One station-authorized PCM attachment. Only the owner task touches the socket.
-mod callback;
-pub use callback::{Clock, Registration};
 mod events;
 mod lease;
 pub use lease::Lease;
 mod scheduled;
+mod sdk;
 pub use scheduled::{ScheduledReceiver, ScheduledSender, Submission};
 mod transfer;
 pub use events::{Event, Events, Kind};
@@ -22,7 +21,7 @@ use std::{
     os::fd::OwnedFd,
     time::Duration,
 };
-pub use transfer::Offer;
+pub use transfer::{Offer, offer_descriptor, require_stream_descriptor, take_descriptor};
 use uuid::Uuid;
 
 const SLOTS: usize = 2;
@@ -176,24 +175,51 @@ impl Worker {
     /// Verify the control peer's kernel identity and acknowledge that exact
     /// grant before making either queue available.
     pub fn attach(socket: OwnedFd, uid: u32, pid: i32, grant: Grant) -> io::Result<(Self, Audio)> {
-        if (socket_domain(&socket)?, socket_type(&socket)?)
+        Self::verify_peer(&socket, uid, pid)?;
+        if !Self::valid_grant(&grant) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let acknowledgment = Self::checked_offer(&socket, &grant)?;
+        Self::attach_verified(socket, grant, acknowledgment)
+    }
+
+    fn verify_peer(socket: &OwnedFd, uid: u32, pid: i32) -> io::Result<()> {
+        if (socket_domain(socket)?, socket_type(socket)?)
             != (AddressFamily::UNIX, SocketType::SEQPACKET)
         {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let peer = socket_peercred(&socket)?;
-        if (peer.uid.as_raw(), peer.pid.as_raw_nonzero().get()) != (uid, pid)
-            || [grant.station, grant.worker, grant.endpoint].contains(&Uuid::nil())
-            || grant.generation == 0
-            || !(8000..=48000).contains(&grant.rate)
-            || now_ns() >= grant.expires
-        {
+        let peer = socket_peercred(socket)?;
+        if (peer.uid.as_raw(), peer.pid.as_raw_nonzero().get()) != (uid, pid) {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        Ok(())
+    }
+
+    fn valid_grant(grant: &Grant) -> bool {
+        ![grant.station, grant.worker, grant.endpoint].contains(&Uuid::nil())
+            && grant.generation != 0
+            && (8000..=48000).contains(&grant.rate)
+            && now_ns() < grant.expires
+    }
+
+    fn checked_offer(socket: &OwnedFd, grant: &Grant) -> io::Result<[u8; HEADER + 12]> {
         let mut hello = grant.handshake();
-        check(&socket, hello)?;
+        check(socket, hello)?;
         hello[4] = 2;
-        send(&socket, &hello, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)?;
+        Ok(hello)
+    }
+
+    fn attach_verified(
+        socket: OwnedFd,
+        grant: Grant,
+        acknowledgment: [u8; HEADER + 12],
+    ) -> io::Result<(Self, Audio)> {
+        send(
+            &socket,
+            &acknowledgment,
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        )?;
         Self::new(socket, grant, 3)
     }
 

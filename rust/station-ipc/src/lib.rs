@@ -85,6 +85,11 @@ impl<const LIMIT: u32> Channel<LIMIT> {
         Ok(Self(stream))
     }
 
+    /// Use an already negotiated stream passed on an authenticated channel.
+    pub fn from_passed_stream(stream: UnixStream, uid: u32, pid: i32) -> io::Result<Self> {
+        Self::authenticated(stream, uid, Some(pid))
+    }
+
     /// Verify the expected server identity before proposing the supported protocol.
     pub async fn connect(stream: UnixStream, uid: u32, pid: Option<i32>) -> io::Result<Self> {
         let mut channel = Self::authenticated(stream, uid, pid)?;

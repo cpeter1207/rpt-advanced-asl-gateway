@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-advanced-asl-gateway"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "base64",
  "bindgen",
@@ -501,12 +501,21 @@ dependencies = [
 
 [[package]]
 name = "rptadv-gateway-pcm"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
+ "libloading",
  "rtrb",
  "rustix",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "rptadv-gateway-pcm-sdk"
+version = "0.1.0-alpha2"
+dependencies = [
+ "bindgen",
+ "libloading",
 ]
 
 [[package]]
@@ -529,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-station-ipc"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-json",
  "rustix",

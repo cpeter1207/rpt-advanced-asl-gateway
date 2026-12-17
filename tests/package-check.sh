@@ -25,6 +25,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dpkg-deb -x "$package" "$stage"
 sh tests/installed.sh "$stage"
+printf "packaged gateway worker ELF: "; sha256sum "$stage/usr/libexec/$name"
+readelf -n "$stage/usr/libexec/$name" | grep "Build ID:"
 case " ${DEB_BUILD_OPTIONS:-} " in
     *' nocheck '*) ;;
     *) ASL_WORKER_UNDER_TEST="$stage/usr/libexec/$name" cargo test --locked --test worker -- --test-threads=1 ;;

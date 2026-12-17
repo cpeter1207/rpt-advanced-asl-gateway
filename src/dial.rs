@@ -38,6 +38,7 @@ pub(super) struct Request {
     jitter_ms: Option<[u32; 3]>,
     events: Option<Profile>,
     lease: Option<Lease>,
+    text: Option<crate::sideband::Profile>,
 }
 
 /// An unattached peer moving once between serialized owners.
@@ -90,6 +91,10 @@ impl Calls {
         {
             return None;
         }
+        let scheduled = matches!(request.events, Some(Profile::Scheduled));
+        if request.text.is_some() && !scheduled {
+            return None;
+        }
         let shared = matches!(request.lease, Some(Lease::Shared));
         if shared {
             if listen.is_none() || !matches!(request.events, Some(Profile::Scheduled)) {
@@ -137,6 +142,7 @@ impl Calls {
         {
             return reply(control, response).await;
         }
+        let refusal = response.clone();
         let answer = match (listen, request.destination, request.address) {
             (Some(listeners), None, None) => {
                 crate::inbound::listen(
@@ -214,7 +220,9 @@ impl Calls {
         response["state"] = json!("answered");
         response["codec"] = json!(peer.codec()?);
         response["rate"] = json!(rate);
-        let scheduled = matches!(request.events, Some(Profile::Scheduled));
+        if let Some(profile) = request.text {
+            response["text"] = json!(profile);
+        }
         if let Some(profile) = request.events {
             response["events"] = json!(profile);
         }
@@ -232,14 +240,31 @@ impl Calls {
             .then(|| owner.scheduled_receiver())
             .transpose()
             .ok()?;
+        let text = if request.text.is_some() {
+            let descriptor = crate::sideband::take(control).await?;
+            let Ok(channel) = crate::sideband::authenticate(control, descriptor) else {
+                return reply(control, refusal).await;
+            };
+            Some((
+                channel,
+                rpt_advanced_asl_gateway::iax::text::TextPipe::new(expires),
+            ))
+        } else {
+            None
+        };
+        let text_grant = json!(grant);
+        let endpoint = request.endpoint;
+        let sequence = request.sequence;
         response["state"] = json!("attached");
         reply(control, response).await?;
         let answer = Answer(peer);
         let pump = move || async move {
             let peer = answer.into_peer();
+            let (channel, pipe) = text.unzip();
             tokio::select! {
                 _ = owner.run() => {},
-                _ = peer.exchange(audio,expires,events,queue) => {},
+                _ = peer.exchange_with_text(audio, expires, events, queue, pipe.as_deref()) => {},
+                _ = crate::sideband::serve(channel, pipe.as_deref(), text_grant, endpoint, sequence) => {},
             }
         };
         let stop = if shared {

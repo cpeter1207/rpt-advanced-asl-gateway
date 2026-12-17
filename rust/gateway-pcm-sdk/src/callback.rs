@@ -1,5 +1,5 @@
 //! Serial Product peer callback owner, moved from private phone gateway calls.
-use super::now_ns;
+use super::Sdk;
 use std::{
     ffi::c_void,
     io::{self, ErrorKind},
@@ -12,10 +12,20 @@ use std::{
 };
 
 impl Clock {
+    /// Create a callback clock using the same monotonic source as the lease.
+    pub fn new(sdk: Sdk) -> Self {
+        Self {
+            sdk,
+            attached: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            deadline: AtomicU64::new(u64::MAX),
+        }
+    }
+
     /// Wake within this many nanoseconds. A maximum value clears the deadline.
     pub fn set_deadline(&self, after: u64) {
         self.deadline
-            .store(now_ns().saturating_add(after), Ordering::Release);
+            .store(self.sdk.now_ns().saturating_add(after), Ordering::Release);
     }
 
     /// Start one callback owner. It can immediately reenter host operations.
@@ -45,7 +55,7 @@ impl Clock {
                     let wait = clock
                         .deadline
                         .swap(u64::MAX, Ordering::AcqRel)
-                        .saturating_sub(now_ns());
+                        .saturating_sub(clock.sdk.now_ns());
                     thread::park_timeout(Duration::from_nanos(wait.min(2_000_000)));
                 }
             })?;
@@ -57,8 +67,8 @@ impl Clock {
 }
 
 /// Monotonic deadline and stop fence for one serialized callback.
-#[derive(Default)]
 pub struct Clock {
+    sdk: Sdk,
     attached: AtomicBool,
     stop: AtomicBool,
     deadline: AtomicU64,

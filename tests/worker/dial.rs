@@ -280,7 +280,8 @@ async fn a_station_bound_dial_carries_both_pcm_directions_until_control_loss() {
         let mut remote = Remote::open(codec);
         let (worker, mut station, grant) = start(codec);
         let mut call = Link::attach(&mut remote, &mut station, &grant, codec);
-        call.traffic(1).await;
+        call.peer.send_text(b"unnegotiated !NEWKEY1!").unwrap();
+        call.traffic(2).await;
         command(&mut station, json!({"op":"observe","grant":grant}));
         assert_eq!(receive(&mut station)["state"], "active");
         if codec == "ulaw" {
@@ -303,6 +304,7 @@ fn invalid_endpoint_grants_never_open_an_iax_call() {
         ("endpoint", json!(Uuid::nil())),
         ("sequence", json!(3)),
         ("events", json!("unsupported")),
+        ("text", json!("asl-v1")),
         ("lease", json!("supervised")),
         ("destination", json!("")),
         ("destination", json!("7".repeat(64))),
@@ -744,4 +746,195 @@ async fn dial_only_has_no_listener_registration_or_reusable_call_authority() {
         link.retired().await;
         finish(worker, fault == "ok");
     }
+}
+
+#[test]
+fn scheduled_peer_allstar_text_is_bidirectional_exact_and_opt_in() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (worker, mut station, grant) = start("ulaw");
+    let mut remote = Remote::open("ulaw");
+    let mut dial = request(&grant, remote.address);
+    dial["op"]["dial"]["events"] = json!("asl-v2");
+    dial["op"]["dial"]["text"] = json!("asl-v1");
+    let endpoint = dial["op"]["dial"]["endpoint"].clone();
+    let expires = dial["op"]["dial"]["expires"].as_u64().unwrap();
+    command(&mut station, dial);
+    let mut peer = remote.accept();
+    let mut response = receive(&mut station);
+    assert_eq!(response["state"], "answered");
+    assert_eq!(response["text"], "asl-v1");
+    let offer = Grant {
+        station: serde_json::from_value(grant["station"].clone()).unwrap(),
+        worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
+        endpoint: serde_json::from_value(endpoint.clone()).unwrap(),
+        generation: 1,
+        rate: 8000,
+        expires,
+        downlink: 0,
+        uplink: 0,
+    }
+    .offer(&station)
+    .unwrap();
+    use std::os::fd::AsFd;
+    let (mut text, remote_text) = UnixStream::pair().unwrap();
+    text.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    rptadv_gateway_pcm::offer_descriptor(&station, b'T', remote_text.as_fd()).unwrap();
+    drop(remote_text);
+    response["state"] = json!("attached");
+    assert_eq!(receive(&mut station), response);
+    let (_pump, _audio) = offer.confirm().unwrap();
+
+    let request = |station: &mut UnixStream, send: Option<Value>, take: bool| {
+        let mut body = json!({"endpoint":endpoint,"sequence":1,"receive":take});
+        if let Some(send) = send {
+            body["send"] = send;
+        }
+        command(station, json!({"grant":grant,"op":{"text":body}}));
+        let receipt = receive(station);
+        assert_eq!(receipt["grant"], grant);
+        assert_eq!(receipt["endpoint"], endpoint);
+        assert_eq!(receipt["sequence"], 1);
+        assert_eq!(receipt["state"], "text");
+        receipt
+    };
+    let until = now_ns() + 3_000_000_000;
+    let initial = b"!NEWKEY1!";
+    let outbound = |token, offset, length, payload: &[u8]| {
+        json!({"token":token,"expires":until,"offset":offset,"length":length,
+               "bytes_b64":STANDARD.encode(payload)})
+    };
+    let mut acknowledgment = request(
+        &mut text,
+        Some(outbound(1, 0, initial.len(), initial)),
+        false,
+    )["sent"]
+        .clone();
+    let mut native = vec![0; 65507];
+    let mut audio = [0.; 8192];
+    let await_sent = |peer: &mut IaxPeer,
+                      station: &mut UnixStream,
+                      acknowledgment: &mut Value,
+                      native: &mut [u8],
+                      audio: &mut [f32],
+                      token,
+                      expected: &[u8]| {
+        let mut observed = false;
+        while !observed || acknowledgment.is_null() {
+            assert!(now_ns() < until, "text not accepted by native owner");
+            if let IaxEvent::Text(count) = peer.poll(audio, native).unwrap() {
+                assert!(!observed, "one authorization cannot replay");
+                assert_eq!(&native[..count], expected);
+                observed = true;
+            }
+            let reply = request(station, None, false);
+            assert!(reply.get("received").is_none());
+            if let Some(receipt) = reply.get("sent") {
+                *acknowledgment = receipt.clone();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*acknowledgment, json!({"token":token,"accepted":true}));
+    };
+    await_sent(
+        &mut peer,
+        &mut text,
+        &mut acknowledgment,
+        &mut native,
+        &mut audio,
+        1,
+        initial,
+    );
+
+    let payload = [b"D 716701 716799 ".as_slice(), &vec![b'x'; 5024]].concat();
+    let one = request(
+        &mut text,
+        Some(outbound(2, 0, payload.len(), &payload[..4096])),
+        false,
+    );
+    assert!(
+        one.get("sent").is_none(),
+        "partial text must not reach native send"
+    );
+    assert!(!matches!(
+        peer.poll(&mut audio, &mut native).unwrap(),
+        IaxEvent::Text(_)
+    ));
+    let mut acknowledgment = request(
+        &mut text,
+        Some(outbound(2, 4096, payload.len(), &payload[4096..])),
+        false,
+    )["sent"]
+        .clone();
+    await_sent(
+        &mut peer,
+        &mut text,
+        &mut acknowledgment,
+        &mut native,
+        &mut audio,
+        2,
+        &payload,
+    );
+
+    peer.send_text(&payload).unwrap();
+    let inbound_until = now_ns() + 2_000_000_000;
+    let mut received = Vec::new();
+    let mut token = None;
+    while received.len() < payload.len() {
+        assert!(now_ns() < inbound_until, "native text not relayed");
+        let paused = request(&mut text, None, false);
+        assert!(paused.get("received").is_none());
+        if let Some(fragment) = request(&mut text, None, true).get("received") {
+            assert_eq!(fragment["offset"], received.len());
+            assert_eq!(fragment["length"], payload.len());
+            let current = fragment["token"].as_u64().unwrap();
+            assert_eq!(*token.get_or_insert(current), current);
+            received.extend(
+                STANDARD
+                    .decode(fragment["bytes_b64"].as_str().unwrap())
+                    .unwrap(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(received, payload);
+    command(&mut station, json!({"grant":grant,"op":"withdraw"}));
+    assert_eq!(receive(&mut station)["state"], "withdrawn");
+    finish(worker, true);
+}
+
+#[test]
+fn text_offer_wrong_type_refuses_leg_without_corrupting_parent_framing() {
+    use std::os::{fd::AsFd, unix::net::UnixDatagram};
+
+    let (worker, mut station, grant) = start("ulaw");
+    let mut remote = Remote::open("ulaw");
+    let mut dial = request(&grant, remote.address);
+    dial["op"]["dial"]["events"] = json!("asl-v2");
+    dial["op"]["dial"]["text"] = json!("asl-v1");
+    let endpoint = dial["op"]["dial"]["endpoint"].clone();
+    let expires = dial["op"]["dial"]["expires"].as_u64().unwrap();
+    command(&mut station, dial);
+    let _peer = remote.accept();
+    assert_eq!(receive(&mut station)["state"], "answered");
+    let _offer = Grant {
+        station: serde_json::from_value(grant["station"].clone()).unwrap(),
+        worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
+        endpoint: serde_json::from_value(endpoint.clone()).unwrap(),
+        generation: 1,
+        rate: 8000,
+        expires,
+        downlink: 0,
+        uplink: 0,
+    }
+    .offer(&station)
+    .unwrap();
+    let (datagram, _other) = UnixDatagram::pair().unwrap();
+    rptadv_gateway_pcm::offer_descriptor(&station, b'T', datagram.as_fd()).unwrap();
+    assert_eq!(
+        receive(&mut station),
+        json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"refused"})
+    );
+    command(&mut station, json!({"grant":grant,"op":"withdraw"}));
+    assert_eq!(receive(&mut station)["state"], "withdrawn");
+    finish(worker, true);
 }

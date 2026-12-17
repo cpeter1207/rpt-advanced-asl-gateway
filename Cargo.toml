@@ -1,12 +1,12 @@
 [workspace]
-members = ["rust/gateway-pcm", "rust/station-ipc"]
+members = ["rust/gateway-pcm", "rust/gateway-pcm-sdk", "rust/station-ipc"]
 resolver = "3"
 
 [workspace.package]
 edition = "2024"
 license = "GPL-2.0-or-later"
 rust-version = "1.88"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 
 [package]
 name = "rpt-advanced-asl-gateway"

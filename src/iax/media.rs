@@ -96,11 +96,24 @@ impl IaxPeer {
     /// Pump a separately admitted, finite-lifetime call. A delayed descriptor
     /// cannot extend its deadline or make an expired packet sendable again.
     pub async fn exchange(
+        self,
+        audio: Audio,
+        expires: u64,
+        events: Option<Events>,
+        scheduled: Option<rptadv_gateway_pcm::ScheduledReceiver>,
+    ) -> Option<()> {
+        self.exchange_with_text(audio, expires, events, scheduled, None)
+            .await
+    }
+
+    /// Pump the separately negotiated text path.
+    pub async fn exchange_with_text(
         mut self,
         mut audio: Audio,
         expires: u64,
         mut events: Option<Events>,
         mut scheduled: Option<rptadv_gateway_pcm::ScheduledReceiver>,
+        sideband: Option<&super::text::TextPipe>,
     ) -> Option<()> {
         let mut serial = 0u64;
         let mut input = vec![0.; 8192];
@@ -123,8 +136,16 @@ impl IaxPeer {
                         source = source.checked_add(chunk.len() as u64)?;
                     }
                 }
+                IaxEvent::Text(n) => {
+                    if let Some(pipe) = sideband {
+                        pipe.incoming(now, &text[..n])?;
+                    }
+                }
                 IaxEvent::Gap(n) => source = source.checked_add(n as u64)?,
                 _ => {}
+            }
+            if let Some(pipe) = sideband {
+                pipe.native_turn(now_ns(), |bytes| self.send_text(bytes).is_ok());
             }
             if let Some(signals) = events.as_mut() {
                 if let Some(kind) = notification(incoming) {
