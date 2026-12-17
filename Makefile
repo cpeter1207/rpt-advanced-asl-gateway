@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := all
 PACKAGE := rpt-advanced-asl-gateway
-PACKAGE_VERSION ?= 0.1.0-alpha1
+PACKAGE_VERSION ?= 0.1.0-alpha2
 SOURCE := $(PACKAGE)-$(PACKAGE_VERSION)
 MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 CARGO_TARGET_DIR ?= $(CURDIR)/target
@@ -30,9 +30,9 @@ else
 export RPT_ADVANCED_LIBDIR ?= /usr/lib/$(MULTIARCH)/rpt_advanced
 endif
 
-.PHONY: all quality lint static-analysis docs test coverage install install-check platform-verify debian-package-check dist clean
+.PHONY: all quality lint static-analysis docs test pcm-sdk-test coverage install install-pcm-sdk install-check platform-verify debian-package-check dist clean
 all: $(SDK_STAMP)
-	cargo build --locked --release -p $(PACKAGE)
+	cargo build --locked --release -p $(PACKAGE) -p rptadv-gateway-pcm
 
 quality: lint static-analysis docs
 
@@ -51,8 +51,13 @@ docs: $(SDK_STAMP)
 	doxygen Doxyfile
 	cargo doc --workspace --no-deps --locked
 
-test: $(SDK_STAMP)
+test: $(SDK_STAMP) pcm-sdk-test
 	cargo test --locked --workspace --all-targets --no-fail-fast
+
+pcm-sdk-test:
+	cargo build --locked -p rptadv-gateway-pcm
+	sh tests/pcm-sdk.sh "$(CARGO_TARGET_DIR)/debug/librptadv_gateway_pcm.so"
+	RPTADV_GATEWAY_PCM_DSO="$(CARGO_TARGET_DIR)/debug/librptadv_gateway_pcm.so" cargo test --locked -p rptadv-gateway-pcm sdk::tests::loads_provider_and_exchanges_pcm_with_linked_worker -- --ignored --exact
 
 coverage: $(SDK_STAMP)
 	mkdir -p build/coverage
@@ -75,6 +80,11 @@ install: all
 		chmod 0644 "$$unit@.service"; \
 	done
 
+install-pcm-sdk: all
+	install -Dm755 "$(CARGO_TARGET_DIR)/release/librptadv_gateway_pcm.so" "$(DESTDIR)/usr/lib/$(MULTIARCH)/librptadv_gateway_pcm.so.1"
+	ln -sfn librptadv_gateway_pcm.so.1 "$(DESTDIR)/usr/lib/$(MULTIARCH)/librptadv_gateway_pcm.so"
+	install -Dm644 rust/gateway-pcm/include/rptadv_gateway_pcm_v1.h "$(DESTDIR)/usr/include/rptadv_gateway_pcm_v1.h"
+
 install-check: all
 	+set -eu; stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
 		$(MAKE) DESTDIR="$$stage" install; sh tests/installed.sh "$$stage"
@@ -94,6 +104,7 @@ debian-package-check: dist $(SDK_STAMP)
 		(cd "$$stage/$(SOURCE)" && dpkg-buildpackage -us -uc -b $(SDK_PROFILE)); \
 		cp "$$stage"/*.deb build/debian-source/
 	sh tests/package-check.sh build/debian-source/$(PACKAGE)_*.deb
+	sh tests/pcm-package.sh build/debian-source/librptadv-gateway-pcm1_*.deb build/debian-source/librptadv-gateway-pcm-dev_*.deb
 
 platform-verify: test install-check debian-package-check
 
