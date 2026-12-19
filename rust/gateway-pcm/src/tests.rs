@@ -533,6 +533,108 @@ fn control_peer_type_and_complete_attach_must_match_before_acknowledgment() {
 }
 
 #[test]
+fn original_receive_timestamp_stays_with_a_signed_worker_pcm_frame() {
+    let (station_ctl, worker_ctl) = std::os::unix::net::UnixStream::pair().unwrap();
+    let g = grant();
+    let offer = g.offer(&station_ctl).unwrap();
+    let (worker, _worker_audio) = Worker::accept_offer(&worker_ctl, g.clone()).unwrap();
+    let (mut station, mut audio) = offer.confirm().unwrap();
+    let now = now_ns();
+    let original = now - 40_000_000;
+    let make = |received, position, samples: &[f32]| {
+        let mut packet = data(&g, position, samples);
+        packet[4] = 4;
+        packet[5] = 2;
+        packet.splice(HEADER..HEADER, u64::to_be_bytes(received));
+        packet
+    };
+
+    // Invalid metadata must not consume the expected coordinate.
+    for invalid in [0, now + 1] {
+        put(&worker.socket, &make(invalid, g.uplink, &[0.125]));
+        station.turn(now).unwrap();
+        assert!(audio.receive(now).is_none());
+    }
+    // At the frame cutoff the original time is no longer earlier than expiry.
+    let mut at_cutoff = make(now, g.uplink, &[0.125]);
+    at_cutoff[72..80].copy_from_slice(&now.to_be_bytes());
+    put(&worker.socket, &at_cutoff);
+    station.turn(now).unwrap();
+    assert!(audio.receive(now).is_none());
+
+    // The existing station-to-worker path accepts ordinary PCM only.
+    let (old_station, mut old_worker, mut old_audio) = start(g.clone());
+    let mut wrong_direction = data(&g, g.downlink, &[0.125]);
+    wrong_direction[5] = ORIGINAL_RX;
+    wrong_direction.splice(HEADER..HEADER, original.to_be_bytes());
+    put(&old_station, &wrong_direction);
+    old_worker.turn(now).unwrap();
+    assert!(old_audio.receive(now).is_none());
+    put(&old_station, &data(&g, g.downlink, &[0.375]));
+    old_worker.turn(now).unwrap();
+    let ordinary = old_audio.receive(now).unwrap();
+    assert_eq!(
+        (
+            ordinary.position,
+            ordinary.samples(),
+            ordinary.original_rx_ns()
+        ),
+        (g.downlink, &[0.375][..], None)
+    );
+
+    // A maximum-span timed frame fits and remains PCM, not a control record.
+    put(&worker.socket, &make(original, g.uplink, &[0.25; FRAMES]));
+    station.turn(now).unwrap();
+    let block = audio
+        .receive(now)
+        .expect("signed timed PCM must be admitted");
+    assert_eq!(block.position, g.uplink);
+    assert_eq!(block.expires, g.expires);
+    assert_eq!(block.original_rx_ns(), Some(original));
+    assert_eq!(block.samples(), &[0.25; FRAMES]);
+
+    let mut legacy = data(&g, g.uplink + FRAMES as u64, &[0.5]);
+    legacy[4] = 4;
+    put(&worker.socket, &legacy);
+    station.turn(now).unwrap();
+    let block = audio.receive(now).unwrap();
+    assert_eq!(block.samples(), &[0.5]);
+    assert_eq!(block.original_rx_ns(), None);
+}
+
+#[test]
+fn original_receive_timestamp_survives_real_worker_publish_and_split() {
+    let (station_ctl, worker_ctl) = std::os::unix::net::UnixStream::pair().unwrap();
+    let g = grant();
+    let offer = g.offer(&station_ctl).unwrap();
+    let (mut worker, mut worker_audio) = Worker::accept_offer(&worker_ctl, g.clone()).unwrap();
+    let (mut station, mut audio) = offer.confirm().unwrap();
+    let now = now_ns();
+    let original = now - 40_000_000;
+    assert!(!audio.publish_received(now, g.downlink, g.expires, original, &[0.5]));
+    assert!(!worker_audio.publish_received(now, g.uplink, g.expires, now + 1, &[0.5]));
+    assert!(!worker_audio.publish_received(now, g.uplink, g.expires, 0, &[0.5]));
+    assert!(!worker_audio.publish_received(now, g.uplink, now, now, &[0.5]));
+    assert!(worker_audio.publish_received(now, g.uplink, g.expires, original, &[0.25; FRAMES]));
+    assert!(worker_audio.publish_received(
+        now + 10_000_000,
+        g.uplink + FRAMES as u64,
+        g.expires,
+        original,
+        &[0.5],
+    ));
+    worker.turn(now + 10_000_000).unwrap();
+    station.turn(now + 10_000_000).unwrap();
+    for (position, sample) in [(g.uplink, 0.25), (g.uplink + FRAMES as u64, 0.5)] {
+        let block = audio.receive(now + 10_000_000).unwrap();
+        assert_eq!(block.position, position);
+        assert_eq!(block.original_rx_ns(), Some(original));
+        assert_eq!(block.expires, g.expires);
+        assert!(block.samples().iter().all(|item| *item == sample));
+    }
+}
+
+#[test]
 fn invalid_frames_never_advance_the_clock_or_extend_their_deadlines() {
     let g = grant();
     let t = now_ns();

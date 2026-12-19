@@ -108,10 +108,33 @@ struct rptadv_pcm_sdk_v1 {
                             struct rptadv_pcm_ends_v1 *out);
     /* Current exclusive monotonic deadline; 0 after retirement. */
     uint64_t (*lease_expires)(const struct rptadv_pcm_lease *lease);
+    /* Optional timed worker PCM; use only after matching route capability.
+     * original_rx_ns is the immutable original CLOCK_MONOTONIC receive reading. */
+    int32_t (*publish_received)(struct rptadv_pcm_audio *audio, uint64_t now,
+                                uint64_t position, uint64_t expires, uint64_t original_rx_ns,
+                                const float *samples, uint32_t count);
+    /* On status 1, writes a block and origin (0 for legacy PCM); otherwise
+     * neither output is written. The two output ranges must not overlap. */
+    int32_t (*receive_with_origin)(struct rptadv_pcm_audio *audio, uint64_t now,
+                                   struct rptadv_pcm_block_v1 *out, uint64_t *original_rx_ns);
 };
 
 /* Immutable for the life of the library. Check size before using a slot. */
 const struct rptadv_pcm_sdk_v1 *rptadv_gateway_pcm_v1(void);
+
+/* Optional ordered hard-release descriptor capability. This separate size-gated
+ * table does not change the PCM SDK table, record or older signed profiles. */
+struct rptadv_pcm_sideband_v1 {
+    size_t size;
+    /* Fixed 'R' ancillary marker. The caller supplies an already connected
+     * Unix stream endpoint as child. Both descriptors are borrowed. */
+    int32_t (*offer_release)(int32_t control_fd, int32_t child_fd);
+    /* On success returns an owned Unix stream descriptor. Checks ancillary
+     * framing and socket family/type, not whether the socket is connected.
+     * -2 is would-block without consuming a marker; -1 is terminal. */
+    int32_t (*take_release)(int32_t control_fd, int32_t *child_fd);
+};
+const struct rptadv_pcm_sideband_v1 *rptadv_gateway_pcm_sideband_v1(void);
 
 #ifdef __cplusplus
 }

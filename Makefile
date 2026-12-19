@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := all
 PACKAGE := rpt-advanced-asl-gateway
-PACKAGE_VERSION ?= 0.1.0-alpha2
+PACKAGE_VERSION ?= 0.1.0-alpha3
 SOURCE := $(PACKAGE)-$(PACKAGE_VERSION)
 MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 CARGO_TARGET_DIR ?= $(CURDIR)/target
@@ -63,6 +63,10 @@ pcm-sdk-fixtures:
 	$(CC) -shared -fPIC -I rust/gateway-pcm/include -DINCOMPLETE rust/gateway-pcm-sdk/tests/rejected_sdk.c -o "$(PCM_SDK_TEST_DSOS)/incomplete.so"
 	$(CC) -shared -fPIC -I rust/gateway-pcm/include -DLEGACY rust/gateway-pcm-sdk/tests/rejected_sdk.c -o "$(PCM_SDK_TEST_DSOS)/legacy.so"
 	$(CC) -shared -fPIC -I rust/gateway-pcm/include rust/gateway-pcm-sdk/tests/rejected_sdk.c -o "$(PCM_SDK_TEST_DSOS)/rejected.so"
+	set -eu; for kind in NULL SHORT NO_OFFER NO_TAKE; do \
+	    $(CC) -shared -fPIC -I rust/gateway-pcm/include -DRELEASE_$$kind rust/gateway-pcm-sdk/tests/rejected_sdk.c \
+	        -o "$(PCM_SDK_TEST_DSOS)/release-$$kind.so"; \
+	done
 
 pcm-sdk-test: pcm-sdk-fixtures
 	sh tests/pcm-sdk.sh "$(CARGO_TARGET_DIR)/debug/librptadv_gateway_pcm.so"

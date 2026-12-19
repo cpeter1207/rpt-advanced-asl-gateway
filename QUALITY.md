@@ -22,3 +22,11 @@ evidence without repeating tests. To produce it independently, run
 native workspace suite. Both platforms keep the optimized extracted Debian
 worker and PCM package tests; the nested archive build itself does not repeat
 the already-executed source workspace suite.
+
+The timed PCM tail extends the existing size-checked v1 table. The existing
+packaged PCM check also exercises original receive time with the extracted
+optimized runtime and its installed header. For mixed-version preflight, set
+RPTADV_GATEWAY_PCM_PACKAGE_LEGACY_DSO to the independently verified alpha2 ELF. The
+same case verifies that the old ABI rejects timed mode and that ordinary audio
+works in both directions with either version owning either end. This does not
+grant timed capability to an older route.

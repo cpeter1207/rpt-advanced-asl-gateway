@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 const SLOTS: usize = 2;
 const HEADER: usize = 80;
+const ORIGINAL_RX: u8 = 2;
+const ORIGINAL_RX_LEN: usize = std::mem::size_of::<u64>();
 const PACKET: usize = HEADER + FRAMES * 4;
 /// Capacity, not a required callback size. A larger span needs multiple blocks.
 pub const FRAMES: usize = 960;
@@ -64,11 +66,17 @@ pub struct Block {
     pub position: u64,
     /// Exclusive monotonic deadline in nanoseconds.
     pub expires: u64,
+    original_rx_ns: u64,
     frames: usize,
     pcm: [f32; FRAMES],
 }
 
 impl Block {
+    /// Original receiver-local monotonic time, never the publication time.
+    pub fn original_rx_ns(&self) -> Option<u64> {
+        (self.original_rx_ns != 0).then_some(self.original_rx_ns)
+    }
+
     /// Only the represented samples, with no padding.
     pub fn samples(&self) -> &[f32] {
         &self.pcm[..self.frames]
@@ -81,12 +89,41 @@ pub struct Audio {
     outgoing: Producer<Block>,
     next: u64,
     lease: Lease,
+    can_publish_received: bool,
 }
 
 impl Audio {
     /// Drop the newest block under backpressure. A subsequent block retains its
     /// true start, so losing a span cannot compress the source timeline.
     pub fn publish(&mut self, now: u64, position: u64, expires: u64, samples: &[f32]) -> bool {
+        self.publish_block(now, position, expires, 0, samples)
+    }
+
+    /// Publish worker ingress with immutable original receive time. Use only on
+    /// a grant whose station has negotiated support for timed worker PCM.
+    pub fn publish_received(
+        &mut self,
+        now: u64,
+        position: u64,
+        expires: u64,
+        original_rx_ns: u64,
+        samples: &[f32],
+    ) -> bool {
+        self.can_publish_received
+            && original_rx_ns != 0
+            && original_rx_ns <= now
+            && original_rx_ns < expires
+            && self.publish_block(now, position, expires, original_rx_ns, samples)
+    }
+
+    fn publish_block(
+        &mut self,
+        now: u64,
+        position: u64,
+        expires: u64,
+        original_rx_ns: u64,
+        samples: &[f32],
+    ) -> bool {
         let Some(end) = position.checked_add(samples.len() as u64) else {
             return false;
         };
@@ -103,6 +140,7 @@ impl Audio {
         let mut block = Block {
             position,
             expires,
+            original_rx_ns,
             frames: samples.len(),
             pcm: [0.; FRAMES],
         };
@@ -235,6 +273,7 @@ impl Worker {
             outgoing: tx,
             next: grant.uplink,
             lease: lease.clone(),
+            can_publish_received: kind == 3,
         };
         Ok((
             Self {
@@ -325,12 +364,20 @@ impl Worker {
             bytes[6..8].copy_from_slice(&(block.frames as u16).to_be_bytes());
             bytes[64..72].copy_from_slice(&block.position.to_be_bytes());
             bytes[72..80].copy_from_slice(&block.expires.to_be_bytes());
-            for (word, sample) in bytes[HEADER..].chunks_exact_mut(4).zip(block.samples()) {
+            let start = if block.original_rx_ns != 0 {
+                bytes[5] |= ORIGINAL_RX;
+                bytes[HEADER..HEADER + ORIGINAL_RX_LEN]
+                    .copy_from_slice(&block.original_rx_ns.to_be_bytes());
+                HEADER + ORIGINAL_RX_LEN
+            } else {
+                HEADER
+            };
+            for (word, sample) in bytes[start..].chunks_exact_mut(4).zip(block.samples()) {
                 word.copy_from_slice(&sample.to_be_bytes());
             }
             match send(
                 &self.socket,
-                &bytes[..HEADER + block.frames * 4],
+                &bytes[..start + block.frames * 4],
                 SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
             ) {
                 Err(Errno::AGAIN) => break,
@@ -348,19 +395,33 @@ impl Worker {
         let Some(end) = position.checked_add(frames as u64) else {
             return;
         };
+        let timed = bytes[5] & ORIGINAL_RX != 0;
+        let start = HEADER + if timed { ORIGINAL_RX_LEN } else { 0 };
+        let expected_flags =
+            u8::from(position > self.grant.downlink) | if timed { ORIGINAL_RX } else { 0 };
         if !(1..=FRAMES).contains(&frames)
-            || size != HEADER + frames * 4
+            || size != start + frames * 4
             || bytes[..5] != self.header[..5]
             || bytes[8..64] != self.header[8..64]
             || position < self.grant.downlink
-            || bytes[5] != u8::from(position > self.grant.downlink)
+            || bytes[5] != expected_flags
             || expires > self.lease.expires()
         {
             return;
         }
+        let original_rx_ns = if timed {
+            let origin = u64::from_be_bytes(bytes[HEADER..start].try_into().unwrap());
+            if self.header[4] != 4 || origin == 0 || origin > now || origin >= expires {
+                return;
+            }
+            origin
+        } else {
+            0
+        };
         let mut block = Block {
             position,
             expires,
+            original_rx_ns,
             frames,
             pcm: [0.; FRAMES],
         };
@@ -368,7 +429,7 @@ impl Worker {
             .pcm
             .iter_mut()
             .take(frames)
-            .zip(bytes[HEADER..].chunks_exact(4))
+            .zip(bytes[start..].chunks_exact(4))
         {
             *sample = f32::from_be_bytes(word.try_into().unwrap());
             if !sample.is_finite() {

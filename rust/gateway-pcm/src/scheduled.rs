@@ -65,6 +65,7 @@ impl ScheduledSender {
         let mut block = Block {
             position,
             expires,
+            original_rx_ns: 0,
             frames: samples.len(),
             pcm: [0.; FRAMES],
         };
@@ -152,6 +153,7 @@ impl Worker {
         let mut block = Block {
             position,
             expires,
+            original_rx_ns: 0,
             frames,
             pcm: [0.; FRAMES],
         };

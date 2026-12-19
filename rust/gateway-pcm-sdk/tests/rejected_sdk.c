@@ -52,6 +52,13 @@ static void drop_audio(struct rptadv_pcm_audio *h) { (void)h; }
 static void drop_events(struct rptadv_pcm_events *h) { (void)h; }
 static void drop_scheduled_receive(struct rptadv_pcm_scheduled_receive *h) { (void)h; }
 
+static int32_t reject_timed_publish(struct rptadv_pcm_audio *h, uint64_t now,
+                                    uint64_t position, uint64_t deadline, uint64_t origin,
+                                    const float *pcm, uint32_t count)
+{
+    (void)h; (void)now; (void)position; (void)deadline; (void)origin; (void)pcm; (void)count;
+    return -1;
+}
 const struct rptadv_pcm_sdk_v1 *rptadv_gateway_pcm_v1(void)
 {
     static struct rptadv_pcm_sdk_v1 table = {
@@ -63,6 +70,7 @@ const struct rptadv_pcm_sdk_v1 *rptadv_gateway_pcm_v1(void)
         .open_scheduled_receive=open_scheduled_receive, .receive_scheduled=receive_scheduled,
         .drop_scheduled_receive=drop_scheduled_receive,
         .accept_offer=invalid_offer,
+        .publish_received=reject_timed_publish,
     };
 #ifdef LEGACY
     table.size = offsetof(struct rptadv_pcm_sdk_v1, accept_offer);
@@ -72,3 +80,29 @@ const struct rptadv_pcm_sdk_v1 *rptadv_gateway_pcm_v1(void)
 #endif
     return &table;
 }
+
+#if defined(RELEASE_NULL) || defined(RELEASE_SHORT) || defined(RELEASE_NO_OFFER) || defined(RELEASE_NO_TAKE)
+#if defined(RELEASE_NO_TAKE)
+static int32_t unused_offer(int32_t control, int32_t child)
+{ (void)control; (void)child; return -1; }
+#endif
+const struct rptadv_pcm_sideband_v1 *rptadv_gateway_pcm_sideband_v1(void)
+{
+#if defined(RELEASE_NULL)
+    return NULL;
+#else
+    static const struct rptadv_pcm_sideband_v1 table = {
+#if defined(RELEASE_SHORT)
+        .size = offsetof(struct rptadv_pcm_sideband_v1, offer_release),
+#else
+        .size = sizeof table,
+#endif
+#if defined(RELEASE_NO_TAKE)
+        .offer_release = unused_offer,
+#endif
+    };
+    return &table;
+#endif
+}
+
+#endif

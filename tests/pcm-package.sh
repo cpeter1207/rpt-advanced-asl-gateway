@@ -33,5 +33,10 @@ case " ${DEB_BUILD_OPTIONS:-} " in
         RPTADV_GATEWAY_PCM_DSO="$lib" RPTADV_GATEWAY_PCM_INCLUDE="$stage/dev/usr/include" \
             cargo test --locked -p rptadv-gateway-pcm-sdk \
             common_provider_acceptance::exact_common_provider_lease_and_bidirectional_pcm_survive_owner_split_without_fallback \
+            -- --exact --nocapture
+        RPTADV_GATEWAY_PCM_DSO="$lib" RPTADV_GATEWAY_PCM_INCLUDE="$stage/dev/usr/include" \
+        RPTADV_GATEWAY_PCM_LEGACY_DSO="${RPTADV_GATEWAY_PCM_PACKAGE_LEGACY_DSO:-}" \
+            cargo test --locked -p rptadv-gateway-pcm-sdk --test route_negative \
+            timed_native_slots_keep_pcm_and_original_receive_clock_together \
             -- --exact --nocapture ;;
 esac

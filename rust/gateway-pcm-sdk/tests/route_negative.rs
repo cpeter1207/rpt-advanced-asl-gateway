@@ -1,6 +1,8 @@
-use rptadv_gateway_pcm_sdk::{Audio, Event, EventKind, MAX_FRAMES, PcmGrant, Pump, Sdk, Span};
+use rptadv_gateway_pcm_sdk::{
+    Audio, Event, EventKind, HardRelease, MAX_FRAMES, PcmGrant, Pump, Sdk, Span,
+};
 use std::{
-    io::ErrorKind,
+    io::{ErrorKind, Read, Write},
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
 };
@@ -12,6 +14,15 @@ fn sdk() -> Sdk {
 }
 
 fn route(sdk: &Sdk, id: u8, now: u64) -> (PcmGrant, Pump, Audio, Pump, Audio) {
+    route_between(sdk, sdk, id, now)
+}
+
+fn route_between(
+    station: &Sdk,
+    worker: &Sdk,
+    id: u8,
+    now: u64,
+) -> (PcmGrant, Pump, Audio, Pump, Audio) {
     let grant = PcmGrant {
         station: [1; 16],
         worker: [2; 16],
@@ -23,10 +34,107 @@ fn route(sdk: &Sdk, id: u8, now: u64) -> (PcmGrant, Pump, Audio, Pump, Audio) {
         rate: 48000,
     };
     let (s, w) = UnixStream::pair().unwrap();
-    let offer = sdk.offer(s.as_fd(), &grant).unwrap();
-    let (peer, remote) = sdk.accept_offer(w.as_fd(), &grant).unwrap();
+    let offer = station.offer(s.as_fd(), &grant).unwrap();
+    let (peer, remote) = worker.accept_offer(w.as_fd(), &grant).unwrap();
     let (pump, audio) = offer.confirm().unwrap();
     (grant, pump, audio, peer, remote)
+}
+
+#[test]
+fn timed_native_slots_keep_pcm_and_original_receive_clock_together() {
+    let sdk = sdk();
+    sdk.require_timed_pcm().unwrap();
+    let now = sdk.now_ns();
+    let original = now - 40_000_000;
+    let (grant, mut pump, mut audio, mut peer, mut remote) = route(&sdk, 3, now);
+
+    for samples in [&[][..], &[0.0; MAX_FRAMES + 1][..]] {
+        assert!(matches!(
+            remote.publish_received(now, 0, grant.expires, original, samples),
+            Err(error) if error.kind() == ErrorKind::InvalidInput
+        ));
+    }
+    assert!(
+        !remote
+            .publish_received(now, 0, grant.expires, now + 1, &[0.125])
+            .unwrap()
+    );
+    assert!(
+        remote
+            .publish_received(now, 0, grant.expires, original, &[0.25; MAX_FRAMES])
+            .unwrap()
+    );
+    assert!(remote.publish(now, MAX_FRAMES as u64, grant.expires, &[0.5]));
+    peer.turn(now).unwrap();
+    pump.turn(now).unwrap();
+    let first = audio.receive_with_origin(now).unwrap().unwrap();
+    assert_eq!(first.position(), 0);
+    assert_eq!(first.expires(), grant.expires);
+    assert_eq!(first.original_rx_ns(), Some(original));
+    assert_eq!(first.samples(), &[0.25; MAX_FRAMES]);
+    let second = audio.receive_with_origin(now).unwrap().unwrap();
+    assert_eq!(second.position(), MAX_FRAMES as u64);
+    assert_eq!(second.original_rx_ns(), None);
+    assert_eq!(second.samples(), &[0.5]);
+    assert!(audio.receive_with_origin(now).unwrap().is_none());
+
+    // The optional descriptor has no effect unless both endpoints select it.
+    let sideband = sdk.require_release_sideband().unwrap();
+    let (control_s, control_w) = UnixStream::pair().unwrap();
+    control_w.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(sideband.take(control_w.as_fd()), Err(e) if e.kind() == ErrorKind::WouldBlock)
+    );
+    let (mut local, child) = UnixStream::pair().unwrap();
+    sideband.offer(control_s.as_fd(), child.as_fd()).unwrap();
+    let mut remote = UnixStream::from(sideband.take(control_w.as_fd()).unwrap());
+    remote
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let release = HardRelease {
+        serial: 1,
+        key_floor: 2,
+        pcm_floor: 3,
+    };
+    local.write_all(&release.encode()).unwrap();
+    let mut encoded = [0; HardRelease::LEN];
+    remote.read_exact(&mut encoded).unwrap();
+    assert_eq!(HardRelease::decode(encoded), Some(release));
+    drop(control_s);
+    assert!(
+        matches!(sideband.take(control_w.as_fd()), Err(e) if e.kind() == ErrorKind::InvalidData)
+    );
+
+    if let Some(file) = std::env::var_os("RPTADV_GATEWAY_PCM_LEGACY_DSO").filter(|s| !s.is_empty())
+    {
+        // SAFETY: the package preflight verifies this published baseline ELF.
+        let legacy = unsafe { Sdk::load_verified(Path::new(&file)) }.unwrap();
+        legacy.require_worker().unwrap();
+        assert!(
+            matches!(legacy.require_release_sideband(), Err(e) if e.kind() == ErrorKind::Unsupported)
+        );
+        assert_eq!(
+            legacy.require_timed_pcm().unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        for (id, station, worker) in [(4, &sdk, &legacy), (5, &legacy, &sdk)] {
+            let (grant, mut pump, mut audio, mut peer, mut remote) =
+                route_between(station, worker, id, now);
+            assert!(remote.publish(now, 0, grant.expires, &[0.625]));
+            peer.turn(now).unwrap();
+            pump.turn(now).unwrap();
+            let block = audio.receive(now).unwrap().unwrap();
+            assert_eq!(block.samples(), &[0.625]);
+            assert_eq!(block.original_rx_ns(), None);
+            assert!(audio.publish(now, 0, grant.expires, &[0.375]));
+            pump.turn(now).unwrap();
+            peer.turn(now).unwrap();
+            let block = remote.receive(now).unwrap().unwrap();
+            assert_eq!(block.samples(), &[0.375]);
+            assert_eq!(block.original_rx_ns(), None);
+        }
+        eprintln!("mixed published alpha2 PCM verified in both owner directions");
+    }
 }
 
 #[test]
@@ -139,6 +247,11 @@ fn incomplete_table_and_invalid_native_output_are_rejected() {
         Err(e) if e.kind()==ErrorKind::InvalidData)
     );
     let fake = unsafe { Sdk::load_verified(&dir.join("rejected.so")) }.unwrap();
+    // This pre-existing shim exports publish_received but not receive_with_origin.
+    assert_eq!(
+        fake.require_timed_pcm().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
     let file = std::fs::File::open("/dev/null").unwrap();
     let grant = PcmGrant {
         station: [1; 16],
@@ -153,6 +266,11 @@ fn incomplete_table_and_invalid_native_output_are_rejected() {
     assert!(matches!(fake.accept_offer(file.as_fd(), &grant),
         Err(error) if error.kind() == ErrorKind::InvalidInput));
     let (mut pump, mut audio) = fake.offer(file.as_fd(), &grant).unwrap().confirm().unwrap();
+
+    assert!(matches!(
+        audio.publish_received(10, 0, grant.expires, 9, &[0.25]),
+        Err(error) if error.kind() == ErrorKind::InvalidInput
+    ));
     for turn in [0, 1, 2] {
         assert!(matches!(audio.receive(turn), Err(e) if e.kind()==ErrorKind::InvalidData));
     }

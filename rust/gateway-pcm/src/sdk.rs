@@ -95,6 +95,8 @@ pub(super) struct SdkV1 {
     drop_scheduled_receive: unsafe extern "C" fn(*mut ScheduledReceiver),
     accept_offer: unsafe extern "C" fn(i32, *const GrantV1, *mut EndsV1) -> i32,
     lease_expires: unsafe extern "C" fn(*const Lease) -> u64,
+    publish_received: unsafe extern "C" fn(*mut Audio, u64, u64, u64, u64, *const f32, u32) -> i32,
+    receive_with_origin: unsafe extern "C" fn(*mut Audio, u64, *mut BlockV1, *mut u64) -> i32,
 }
 
 static SDK_V1: SdkV1 = SdkV1 {
@@ -124,12 +126,61 @@ static SDK_V1: SdkV1 = SdkV1 {
     drop_scheduled_receive: release::<ScheduledReceiver>,
     accept_offer,
     lease_expires,
+    publish_received,
+    receive_with_origin,
 };
 
 /// An immutable prefix. Handles are private to the producing shared object.
 #[unsafe(no_mangle)]
 pub(super) extern "C" fn rptadv_gateway_pcm_v1() -> *const SdkV1 {
     &SDK_V1
+}
+
+#[repr(C)]
+pub(super) struct SidebandV1 {
+    size: usize,
+    offer_release: unsafe extern "C" fn(i32, i32) -> i32,
+    take_release: unsafe extern "C" fn(i32, *mut i32) -> i32,
+}
+
+static SIDEBAND_V1: SidebandV1 = SidebandV1 {
+    size: size_of::<SidebandV1>(),
+    offer_release,
+    take_release,
+};
+
+#[unsafe(no_mangle)]
+pub(super) extern "C" fn rptadv_gateway_pcm_sideband_v1() -> *const SidebandV1 {
+    &SIDEBAND_V1
+}
+
+unsafe extern "C" fn offer_release(control: i32, child: i32) -> i32 {
+    if control < 0 || child < 0 {
+        return -1;
+    }
+    let control = unsafe { BorrowedFd::borrow_raw(control) };
+    let child = unsafe { BorrowedFd::borrow_raw(child) };
+    match super::offer_descriptor(control, b'R', child) {
+        Ok(()) => 0,
+        Err(error) if error.kind() == ErrorKind::WouldBlock => -2,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn take_release(control: i32, out: *mut i32) -> i32 {
+    use std::os::fd::IntoRawFd;
+    if control < 0 || out.is_null() {
+        return -1;
+    }
+    let control = unsafe { BorrowedFd::borrow_raw(control) };
+    match super::take_descriptor(control, b'R') {
+        Ok(child) if super::require_stream_descriptor(&child).is_ok() => {
+            unsafe { out.write(child.into_raw_fd()) };
+            0
+        }
+        Err(error) if error.kind() == ErrorKind::WouldBlock => -2,
+        _ => -1,
+    }
 }
 
 extern "C" fn clock() -> u64 {
@@ -216,6 +267,42 @@ unsafe extern "C" fn publish(
     samples: *const f32,
     count: u32,
 ) -> i32 {
+    // SAFETY: same borrowed audio and precisely bounded sample contract.
+    unsafe { publish_inner(audio, now, position, expires, None, samples, count) }
+}
+
+unsafe extern "C" fn publish_received(
+    audio: *mut Audio,
+    now: u64,
+    position: u64,
+    expires: u64,
+    original_rx_ns: u64,
+    samples: *const f32,
+    count: u32,
+) -> i32 {
+    // SAFETY: same borrowed audio and precisely bounded sample contract.
+    unsafe {
+        publish_inner(
+            audio,
+            now,
+            position,
+            expires,
+            Some(original_rx_ns),
+            samples,
+            count,
+        )
+    }
+}
+
+unsafe fn publish_inner(
+    audio: *mut Audio,
+    now: u64,
+    position: u64,
+    expires: u64,
+    original_rx_ns: Option<u64>,
+    samples: *const f32,
+    count: u32,
+) -> i32 {
     if samples.is_null() || !(1..=FRAMES as u32).contains(&count) {
         return -1;
     }
@@ -224,10 +311,36 @@ unsafe extern "C" fn publish(
         return -1;
     };
     let samples = unsafe { slice::from_raw_parts(samples, count as usize) };
-    i32::from(audio.publish(now, position, expires, samples))
+    i32::from(match original_rx_ns {
+        Some(origin) => audio.publish_received(now, position, expires, origin, samples),
+        None => audio.publish(now, position, expires, samples),
+    })
 }
 
 unsafe extern "C" fn receive(audio: *mut Audio, now: u64, out: *mut BlockV1) -> i32 {
+    // SAFETY: the caller supplies the original complete block slot.
+    unsafe { receive_inner(audio, now, out, None) }
+}
+
+unsafe extern "C" fn receive_with_origin(
+    audio: *mut Audio,
+    now: u64,
+    out: *mut BlockV1,
+    original_rx_ns: *mut u64,
+) -> i32 {
+    if original_rx_ns.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller provides two writable, nonoverlapping outputs.
+    unsafe { receive_inner(audio, now, out, Some(original_rx_ns)) }
+}
+
+unsafe fn receive_inner(
+    audio: *mut Audio,
+    now: u64,
+    out: *mut BlockV1,
+    original_rx_ns: Option<*mut u64>,
+) -> i32 {
     if out.is_null() {
         return -1;
     }
@@ -238,8 +351,11 @@ unsafe extern "C" fn receive(audio: *mut Audio, now: u64, out: *mut BlockV1) -> 
     let Some(block) = audio.receive(now) else {
         return 0;
     };
-    // SAFETY: caller provides a writable complete block slot without aliasing audio.
+    // SAFETY: caller provides writable and nonoverlapping outputs without aliasing audio.
     unsafe {
+        if let Some(origin) = original_rx_ns {
+            origin.write(block.original_rx_ns().unwrap_or(0));
+        }
         out.write(BlockV1 {
             position: block.position,
             expires: block.expires,
@@ -423,6 +539,64 @@ unsafe extern "C" fn release<T>(value: *mut T) {
 mod tests {
     use super::*;
     use std::{mem::MaybeUninit, os::fd::AsRawFd, os::unix::net::UnixStream};
+
+    #[test]
+    fn release_sideband_returns_bounded_io_status_without_consuming_pcm() {
+        use std::{io::Write, os::fd::FromRawFd, os::unix::net::UnixDatagram};
+
+        let api = unsafe { &*rptadv_gateway_pcm_sideband_v1() };
+        let (mut station, worker) = UnixStream::pair().unwrap();
+        let (release, child) = UnixStream::pair().unwrap();
+        let (datagram, _mate) = UnixDatagram::pair().unwrap();
+        let s = station.as_raw_fd();
+        let w = worker.as_raw_fd();
+        let child_fd = child.as_raw_fd();
+        let mut received = -1;
+        unsafe {
+            assert_eq!((api.offer_release)(-1, child_fd), -1);
+            assert_eq!((api.offer_release)(s, -1), -1);
+            assert_eq!((api.take_release)(-1, &mut received), -1);
+            assert_eq!((api.take_release)(w, ptr::null_mut()), -1);
+            assert_eq!((api.take_release)(w, &mut received), -2);
+            assert_eq!(received, -1);
+
+            assert_eq!((api.offer_release)(s, datagram.as_raw_fd()), 0);
+            assert_eq!((api.take_release)(w, &mut received), -1);
+            assert_eq!(received, -1);
+            assert_eq!((api.offer_release)(s, child_fd), 0);
+            assert_eq!((api.take_release)(w, &mut received), 0);
+            drop(UnixStream::from_raw_fd(received));
+        }
+
+        station.set_nonblocking(true).unwrap();
+        let bytes = [0; 4096];
+        let mut blocked = false;
+        for _ in 0..256 {
+            match station.write(&bytes) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    blocked = true;
+                    break;
+                }
+                result => assert!(result.unwrap() > 0),
+            }
+        }
+        assert!(
+            blocked,
+            "fixture failed to reach bounded local socket backpressure"
+        );
+        assert_eq!(unsafe { (api.offer_release)(s, child_fd) }, -2);
+
+        drop(worker);
+        assert_eq!(unsafe { (api.offer_release)(s, child_fd) }, -1);
+        drop(station);
+        let (closed, eof) = UnixStream::pair().unwrap();
+        drop(closed);
+        assert_eq!(
+            unsafe { (api.take_release)(eof.as_raw_fd(), &mut received) },
+            -1
+        );
+        assert!(release.peer_addr().is_ok());
+    }
 
     #[test]
     fn sends_and_receives_samples_via_the_station_abi() {
@@ -652,6 +826,97 @@ mod tests {
                     uplink.samples[0]
                 ),
                 (17, grant.expires, 1, -0.5)
+            );
+
+            // Use the actual negotiated worker endpoint under the in-process ABI,
+            // so the native coverage report includes the provider implementation.
+            let origin = now - 1;
+            assert_eq!(
+                (api.publish_received)(
+                    peer.audio,
+                    now,
+                    18,
+                    grant.expires,
+                    now + 1,
+                    [0.25].as_ptr(),
+                    1
+                ),
+                0
+            );
+            assert_eq!(
+                (api.publish_received)(
+                    peer.audio,
+                    now,
+                    18,
+                    grant.expires,
+                    origin,
+                    [0.5].as_ptr(),
+                    1
+                ),
+                1
+            );
+            assert_eq!(
+                (api.publish)(peer.audio, now, 19, grant.expires, [0.75].as_ptr(), 1),
+                1
+            );
+            assert_eq!((api.pump)(peer.pump, now), 0);
+            assert_eq!((api.pump)(local.pump, now), 0);
+
+            let mut stamp = u64::MAX;
+            assert_eq!(
+                (api.receive_with_origin)(local.audio, now, block.as_mut_ptr(), ptr::null_mut()),
+                -1
+            );
+            assert_eq!(
+                (api.receive_with_origin)(local.audio, now, ptr::null_mut(), &mut stamp),
+                -1
+            );
+            assert_eq!(stamp, u64::MAX);
+            assert_eq!(
+                (api.receive_with_origin)(local.audio, now, block.as_mut_ptr(), &mut stamp),
+                1
+            );
+            let timed = block.assume_init_read();
+            assert_eq!(
+                (
+                    timed.position,
+                    timed.expires,
+                    timed.count,
+                    timed.samples[0],
+                    stamp
+                ),
+                (18, grant.expires, 1, 0.5, origin)
+            );
+
+            assert_eq!(
+                (api.receive_with_origin)(local.audio, now, block.as_mut_ptr(), &mut stamp),
+                1
+            );
+            let ordinary = block.assume_init_read();
+            assert_eq!(
+                (
+                    ordinary.position,
+                    ordinary.count,
+                    ordinary.samples[0],
+                    stamp
+                ),
+                (19, 1, 0.75, 0)
+            );
+
+            let mut unchanged = ordinary;
+            stamp = u64::MAX;
+            assert_eq!(
+                (api.receive_with_origin)(local.audio, now, &mut unchanged, &mut stamp),
+                0
+            );
+            assert_eq!(
+                (
+                    unchanged.position,
+                    unchanged.count,
+                    unchanged.samples[0],
+                    stamp
+                ),
+                (19, 1, 0.75, u64::MAX)
             );
             let reported = (api.lease_expires)(lease);
             assert_eq!((api.pump)(peer.pump, reported), -1);
