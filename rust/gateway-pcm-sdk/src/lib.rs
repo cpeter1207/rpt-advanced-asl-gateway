@@ -59,6 +59,8 @@ macro_rules! slot {
     };
 }
 
+mod release;
+pub use release::{HardRelease, ReleaseSideband};
 mod scheduled;
 mod worker;
 pub use scheduled::{ScheduledReceive, ScheduledSend, Span};
@@ -104,6 +106,16 @@ impl Sdk {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(Self(Arc::new(native)))
+    }
+
+    /// Require both optional timed-PCM slots before granting a timed route.
+    pub fn require_timed_pcm(&self) -> io::Result<()> {
+        if slot!(self.0, publish_received).is_some() && slot!(self.0, receive_with_origin).is_some()
+        {
+            Ok(())
+        } else {
+            Err(ErrorKind::Unsupported.into())
+        }
     }
 
     /// Read the provider's monotonic clock on the control owner.
@@ -206,7 +218,7 @@ impl Pump {
 }
 
 /// Lease expiry remains distinct from capture time and from sample position.
-pub struct Block<'a>(&'a abi::rptadv_pcm_block_v1);
+pub struct Block<'a>(&'a abi::rptadv_pcm_block_v1, Option<u64>);
 
 impl Block<'_> {
     pub fn position(&self) -> u64 {
@@ -214,6 +226,9 @@ impl Block<'_> {
     }
     pub fn expires(&self) -> u64 {
         self.0.expires
+    }
+    pub fn original_rx_ns(&self) -> Option<u64> {
+        self.1
     }
     pub fn samples(&self) -> &[f32] {
         &self.0.samples[..self.0.count as usize]
@@ -240,17 +255,65 @@ impl Audio {
         }
     }
 
+    /// Publish real worker PCM with its immutable original reception time.
+    /// Requires matching timed-route capability, not just this DSO's slots.
+    pub fn publish_received(
+        &mut self,
+        now: u64,
+        position: u64,
+        expires: u64,
+        original_rx_ns: u64,
+        samples: &[f32],
+    ) -> io::Result<bool> {
+        let publish = slot!(self.0.sdk.0, publish_received).ok_or(ErrorKind::Unsupported)?;
+        if samples.is_empty() || samples.len() > abi::RPTADV_PCM_MAX_FRAMES as usize {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        match unsafe {
+            publish(
+                self.0.as_raw(),
+                now,
+                position,
+                expires,
+                original_rx_ns,
+                samples.as_ptr(),
+                samples.len() as u32,
+            )
+        } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+
     /// Read the next current block without blocking, allocation or clock I/O.
     pub fn receive(&mut self, now: u64) -> io::Result<Option<Block<'_>>> {
         let receive = slot!(self.0.sdk.0, receive).unwrap();
-        match unsafe { receive(self.0.as_raw(), now, self.1.as_mut_ptr()) } {
+        let status = unsafe { receive(self.0.as_raw(), now, self.1.as_mut_ptr()) };
+        self.checked_block(status, None)
+    }
+
+    /// Like receive, with original worker reception time when supplied.
+    pub fn receive_with_origin(&mut self, now: u64) -> io::Result<Option<Block<'_>>> {
+        let receive = slot!(self.0.sdk.0, receive_with_origin).ok_or(ErrorKind::Unsupported)?;
+        let mut origin = 0;
+        let status = unsafe { receive(self.0.as_raw(), now, self.1.as_mut_ptr(), &mut origin) };
+        self.checked_block(status, (origin != 0).then_some(origin))
+    }
+
+    fn checked_block(
+        &self,
+        status: i32,
+        original_rx_ns: Option<u64>,
+    ) -> io::Result<Option<Block<'_>>> {
+        match status {
             0 => Ok(None),
             1 => {
                 let out = unsafe { self.1.assume_init_ref() };
                 if out.count == 0 || out.count as usize > out.samples.len() {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                Ok(Some(Block(out)))
+                Ok(Some(Block(out, original_rx_ns)))
             }
             _ => Err(ErrorKind::InvalidData.into()),
         }
@@ -314,6 +377,10 @@ mod appended_slots {
         let sdk = unsafe { Sdk::load_verified(Path::new(&file)).unwrap() };
         assert_eq!(
             sdk.require_worker().unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            sdk.require_timed_pcm().unwrap_err().kind(),
             ErrorKind::Unsupported
         );
         let (station, _peer) = UnixStream::pair().unwrap();
