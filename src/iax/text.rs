@@ -37,8 +37,33 @@ struct Message {
     offset: usize,
 }
 
+/// One native original voice coordinate with its conservative receipt time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RadioVoice {
+    /// Strictly advancing original IAX source position.
+    pub position: u64,
+    /// Absolute monotonic arrival in nanoseconds.
+    pub born_ns: u64,
+    /// Explicit unkey serial current at native admission.
+    pub unkey_serial: u64,
+}
+
+/// Independent native observations, not station transmit authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RadioIngress {
+    /// Number of reliably sequenced explicit releases on this attachment.
+    pub explicit_unkey_serial: u64,
+    /// Accepted positive key tied to the latest release epoch, or absent.
+    pub key_unkey_serial: Option<u64>,
+    /// Exclusive downlink sample cursor proved for this tag/authority epoch.
+    pub tagged_through: Option<u64>,
+    /// Latest progressing original voice, not decoded/queued media.
+    pub voice: Option<RadioVoice>,
+}
+
 #[derive(Default)]
 struct State {
+    radio_ingress: Option<RadioIngress>,
     last_tx: u64,
     last_rx: u64,
     tx: Option<Message>,
@@ -62,6 +87,7 @@ impl State {
 /// its exclusive IAX owner. Never operated on a Product/audio callback.
 pub struct TextPipe {
     expires: u64,
+    radio_lease: Option<rptadv_gateway_pcm::Lease>,
     state: Mutex<State>,
 }
 
@@ -70,8 +96,77 @@ impl TextPipe {
     pub fn new(expires: u64) -> Arc<Self> {
         Arc::new(Self {
             expires,
+            radio_lease: None,
             state: Mutex::default(),
         })
+    }
+
+    /// Enable the separately negotiated native ingress profile for this lease.
+    pub(crate) fn with_radio_ingress(
+        worker: &mut rptadv_gateway_pcm::Worker,
+        audio: &mut rptadv_gateway_pcm::Audio,
+    ) -> std::io::Result<Arc<Self>> {
+        // Claim the matching pair once. This observer only reads expiry and
+        // never extends the lease. Either endpoint dropping revokes it.
+        let lease = worker.renewal(audio)?;
+        Ok(Arc::new(Self {
+            expires: lease.expires(),
+            radio_lease: Some(lease),
+            state: Mutex::default(),
+        }))
+    }
+
+    /// Whether the controller negotiated the native ingress extension.
+    pub fn radio_enabled(&self) -> bool {
+        self.radio_lease.is_some()
+    }
+
+    /// The sideband may not report facts after the same PCM lease ends.
+    pub fn check_radio_lease(&self, now: u64) -> Option<()> {
+        self.radio_lease
+            .as_ref()
+            .is_none_or(|lease| now < lease.expires())
+            .then_some(())
+    }
+
+    /// Fetch the latest owner snapshot, separately from text credits and PCM.
+    pub fn radio_ingress(&self, now: u64) -> Option<RadioIngress> {
+        self.check_radio_lease(now)?;
+        self.lock().radio_ingress
+    }
+
+    pub(crate) fn observe_radio(&self, now: u64, mut value: RadioIngress) -> Option<()> {
+        self.check_radio_lease(now)?;
+        if !self.radio_enabled() {
+            return None;
+        }
+        let mut state = self.lock();
+        if let Some(prior) = state.radio_ingress {
+            if value.explicit_unkey_serial < prior.explicit_unkey_serial
+                || prior
+                    .tagged_through
+                    .zip(value.tagged_through)
+                    .is_some_and(|(old, new)| new < old)
+            {
+                return None;
+            }
+            if value.explicit_unkey_serial == prior.explicit_unkey_serial
+                && value.key_unkey_serial == Some(value.explicit_unkey_serial)
+                && value.tagged_through.is_none()
+            {
+                value.tagged_through = prior.tagged_through;
+            }
+            if let Some(voice) = prior.voice
+                && value
+                    .voice
+                    .is_none_or(|fresh| fresh.position <= voice.position)
+            {
+                // Repeated snapshot reads never re-time an accepted packet.
+                value.voice = Some(voice);
+            }
+        }
+        state.radio_ingress = Some(value);
+        Some(())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

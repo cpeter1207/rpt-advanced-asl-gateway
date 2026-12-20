@@ -1,3 +1,12 @@
+rpt-advanced-asl-gateway (0.1.0~alpha4-1) trixie; urgency=medium
+
+  * Add the optional ASL radio ingress profile to scheduled dial and
+    listen calls. Preserve the original audio and text profiles.
+  * Require IAX2 alpha17 for original voice and rendered packet
+    observations. Keep the existing PCM ABI and timing limits.
+
+ -- Codex <codex@localhost>  Sun, 20 Dec 2026 22:56:00 +0000
+
 rpt-advanced-asl-gateway (0.1.0~alpha3-1) trixie; urgency=medium
 
   * Add optional timed receive PCM and a separate ordered release sideband

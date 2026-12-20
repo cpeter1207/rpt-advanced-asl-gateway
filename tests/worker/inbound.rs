@@ -243,15 +243,20 @@ impl Live {
 
 #[tokio::test]
 async fn shared_admission_keeps_calls_independent_during_authorization() {
-    calls(false).await;
+    calls(false, "asl-v1").await;
 }
 
 #[tokio::test]
 async fn group_challenge_binds_one_of_two_accounts_on_a_shared_port() {
-    calls(true).await;
+    calls(true, "asl-v1").await;
 }
 
-async fn calls(grouped: bool) {
+#[tokio::test]
+async fn grouped_radio_keeps_first_call_live_without_attributing_egress_to_ingress() {
+    calls(true, "asl-radio-ingress-v1").await;
+}
+
+async fn calls(grouped: bool, profile: &str) {
     let (worker, mut control, grant, port) = if grouped {
         use crate::group::*;
         let (worker, mut control, grant) = open();
@@ -274,7 +279,7 @@ async fn calls(grouped: bool) {
         let endpoint = Uuid::new_v4();
         let mut listen = shared(&grant, sequence, endpoint);
         if sequence == 1 {
-            listen["op"]["listen"]["text"] = json!("asl-v1");
+            listen["op"]["listen"]["text"] = json!(profile);
         }
         command(&mut control, listen);
         let mut receipt = json!({"grant":grant,"endpoint":endpoint,"sequence":sequence,"state":"listening","lease":"shared"});
@@ -325,6 +330,18 @@ async fn calls(grouped: bool) {
                 assert_eq!(receipt["state"], "text");
                 if let Some(sent) = receipt.get("sent") {
                     assert_eq!(*sent, json!({"token":1,"accepted":true}));
+                    // Only the first leg sent PCM. Neither peer has sent any voice in.
+                    if profile == "asl-radio-ingress-v1" {
+                        assert_eq!(
+                            receipt["radio_ingress"],
+                            json!({
+                                "explicit_unkey_serial":0,"key_unkey_serial":null,
+                                "voice":null,"tagged_through":null
+                            })
+                        );
+                    } else {
+                        assert!(receipt.get("radio_ingress").is_none());
+                    }
                     break;
                 }
                 op.as_object_mut().unwrap().remove("send");
@@ -340,7 +357,7 @@ async fn calls(grouped: bool) {
         receipt["events"] = json!("asl-v2");
         receipt["origin_ns"] = json!(answer["origin_ns"].as_u64().unwrap());
         if sequence == 1 {
-            receipt["text"] = json!("asl-v1");
+            receipt["text"] = json!(profile);
         }
         assert_eq!(answer, receipt);
         let attachment = Grant {

@@ -3,7 +3,7 @@ Section: hamradio
 Priority: optional
 Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), libclang-dev,
- librptadv-iax2-client-dev (>= 0.1.0~alpha16) <!pkg.rpt-advanced-asl-gateway.sdk>,
+ librptadv-iax2-client-dev (>= 0.1.0~alpha17) <!pkg.rpt-advanced-asl-gateway.sdk>,
  librptadv-codec-dev (>= 0.1.0~alpha2) <!pkg.rpt-advanced-asl-gateway.sdk>,
  python3 <!nocheck>,
  librptadv-jitter-adapter1 (>= 0.1.0~alpha30-1) <!nocheck !pkg.rpt-advanced-asl-gateway.sdk>
@@ -15,7 +15,7 @@ Package: rpt-advanced-asl-gateway
 Architecture: amd64 arm64
 Depends: ${misc:Depends}, ${shlibs:Depends},
  librptadv-jitter-adapter1 (>= 0.1.0~alpha30-1),
- librptadv-iax2-client2 (>= 0.1.0~alpha16),
+ librptadv-iax2-client2 (>= 0.1.0~alpha17),
  librptadv-codec-g7111 (>= 0.1.0~alpha2),
  librptadv-codec-pcm1 (>= 0.1.0~alpha2),
  librptadv-codec-gsm1 (>= 0.1.0~alpha2),

@@ -119,6 +119,7 @@ impl IaxPeer {
         let mut input = vec![0.; 8192];
         let mut text = vec![0; 65507];
         let mut source = 0u64;
+        let mut last_rendered: Option<super::text::RadioVoice> = None;
         let mut expected = None;
         let mut pending = None;
         let rate = u64::from(self.sample_rate_hz());
@@ -128,11 +129,43 @@ impl IaxPeer {
                 return None;
             }
             let incoming = self.poll(&mut input, &mut text).ok()?;
+            if matches!(incoming, IaxEvent::Hangup | IaxEvent::NeedCapacity(_)) {
+                return None;
+            }
+            // Publish confirmed ingress on the profile's ordered control path
+            // before any decoded PCM from this same turn can be queued.
+            let mut original_rx_ns = None;
+            if let Some(pipe) = sideband.filter(|pipe| pipe.radio_enabled()) {
+                if !audio.active(now_ns()) {
+                    return None;
+                }
+                let mut observation = self.radio_ingress().ok()?;
+                if let IaxEvent::Audio(frames) = incoming {
+                    let rendered = self.rendered_radio(Some(frames)).ok()?.map(|mut tag| {
+                        if let Some(prior) = last_rendered
+                            && (prior.position, prior.unkey_serial)
+                                == (tag.position, tag.unkey_serial)
+                        {
+                            // The approximate age read must not re-time a split packet.
+                            tag.born_ns = prior.born_ns;
+                        }
+                        last_rendered = Some(tag);
+                        tag
+                    });
+                    original_rx_ns = bind_rendered(&mut observation, rendered, source, frames);
+                }
+                pipe.observe_radio(now_ns(), observation)?;
+            }
             match incoming {
-                IaxEvent::Hangup | IaxEvent::NeedCapacity(_) => return None,
                 IaxEvent::Audio(n) => {
+                    let until = (now + AGE).min(expires);
+                    let published_now = original_rx_ns.map_or(now, |_| now_ns());
                     for chunk in input[..n].chunks(FRAMES) {
-                        audio.publish(now, source, (now + AGE).min(expires), chunk);
+                        if let Some(original) = original_rx_ns {
+                            audio.publish_received(published_now, source, until, original, chunk);
+                        } else {
+                            audio.publish(now, source, until, chunk);
+                        }
                         source = source.checked_add(chunk.len() as u64)?;
                     }
                 }
@@ -214,6 +247,24 @@ impl IaxPeer {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
+}
+
+// Only the just-rendered real packet can label this PCM span. The ordered
+// control proof sequesters the upper bound until its exact epoch is visible.
+fn bind_rendered(
+    observation: &mut super::text::RadioIngress,
+    rendered: Option<super::text::RadioVoice>,
+    source: u64,
+    frames: usize,
+) -> Option<u64> {
+    let rendered = rendered.filter(|tag| {
+        tag.born_ns != 0
+            && frames != 0
+            && observation.key_unkey_serial == Some(tag.unkey_serial)
+            && observation.explicit_unkey_serial == tag.unkey_serial
+    })?;
+    observation.tagged_through = Some(source.checked_add(frames as u64)?);
+    Some(rendered.born_ns)
 }
 
 /// Remote key state is an observation only. It cannot request transmission.

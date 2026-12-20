@@ -10,10 +10,10 @@ ARCHIVE = "https://cpeter1207.github.io/USBRadioPlus"
 # USBRadioPlus release key A0D5 A79E 0F5C 45E9 E636 7995 0951 502B AC79 5E55.
 KEY_SHA256 = "5b02cd45e62d65e93541ad0ad3f55598cdd05f1a8c175f6407c018b72422524b"
 PROVIDERS = {
-    "librptadv-iax2-client-dev": "0.1.0~alpha16",
+    "librptadv-iax2-client-dev": "0.1.0~alpha17",
     "librptadv-codec-dev": "0.1.0~alpha2",
     "librptadv-jitter-adapter1": "0.1.0~alpha30-1",
-    "librptadv-iax2-client2": "0.1.0~alpha16",
+    "librptadv-iax2-client2": "0.1.0~alpha17",
     "librptadv-codec-g7111": "0.1.0~alpha2",
     "librptadv-codec-pcm1": "0.1.0~alpha2",
     "librptadv-codec-gsm1": "0.1.0~alpha2",

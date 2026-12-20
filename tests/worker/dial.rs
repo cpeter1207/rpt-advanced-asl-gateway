@@ -748,6 +748,196 @@ async fn dial_only_has_no_listener_registration_or_reusable_call_authority() {
     }
 }
 
+fn supervised_radio_dial(address: SocketAddr) -> (Child, UnixStream, Value, Uuid, u64) {
+    let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (worker, mut station, grant) = negotiate_with_role(&["--dial-only"]);
+    let mut auth = prepare(&grant, reserved.local_addr().unwrap().port());
+    auth["op"] = json!("prepare_dial");
+    auth["account"].as_object_mut().unwrap().remove("registrar");
+    auth["account"]["codecs"] = json!(["ulaw"]);
+    command(&mut station, auth);
+    assert_eq!(
+        receive(&mut station),
+        json!({"state":"prepared","grant":grant})
+    );
+    command(&mut station, json!({"op":"activate","grant":grant}));
+    assert_eq!(
+        receive(&mut station),
+        json!({"state":"active","grant":grant,"registration":"off"})
+    );
+
+    let mut dial = request(&grant, address);
+    let endpoint: Uuid = serde_json::from_value(dial["op"]["dial"]["endpoint"].clone()).unwrap();
+    let op = &mut dial["op"]["dial"];
+    op["events"] = json!("asl-v2");
+    op["text"] = json!("asl-radio-ingress-v1");
+    op["lease"] = json!("supervised");
+    let expires = now_ns() + 600_000_000;
+    op["expires"] = json!(expires);
+    command(&mut station, dial);
+    (worker, station, grant, endpoint, expires)
+}
+
+#[test]
+fn supervised_radio_refuses_an_answer_after_setup_expiry() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (worker, mut station, grant, endpoint, expires) =
+        supervised_radio_dial(socket.local_addr().unwrap());
+
+    // The worker ACKs ACCEPT in time, then ACKs the valid ANSWER after expiry.
+    // No descriptor is offered. The parent must remain usable for withdrawal.
+    let peer = RadioRemote::accept(socket);
+    assert!(now_ns() < expires);
+    std::thread::sleep(Duration::from_nanos(expires.saturating_sub(now_ns())));
+    assert!(now_ns() >= expires);
+    peer.full(1, 0, [4, 4], &[]);
+    assert_eq!(
+        receive(&mut station),
+        json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"refused"})
+    );
+    command(&mut station, json!({"op":"withdraw","grant":grant}));
+    assert_eq!(
+        receive(&mut station),
+        json!({"grant":grant,"state":"withdrawn"})
+    );
+    finish(worker, true);
+}
+
+#[test]
+fn supervised_dial_refuses_valid_text_after_setup_expiry_and_releases_the_leg() {
+    use std::{io::ErrorKind, os::fd::AsFd};
+
+    let mut remote = Remote::open("ulaw");
+    let (mut text, remote_text) = UnixStream::pair().unwrap();
+    text.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (worker, mut station, grant, endpoint, expires) = supervised_radio_dial(remote.address);
+    let _peer = remote.accept();
+    let answered = receive(&mut station);
+    let origin = answered["origin_ns"].as_u64().unwrap();
+    assert!(origin <= now_ns());
+    assert_eq!(
+        answered,
+        json!({"grant":grant,"state":"answered","sequence":1,"endpoint":endpoint,
+            "rate":8000,"codec":"ulaw","origin_ns":origin,"events":"asl-v2",
+            "text":"asl-radio-ingress-v1","lease":"supervised"})
+    );
+
+    // Keep the real PCM offer pending. Only an attached receipt permits confirm().
+    let before_pcm = now_ns();
+    let _offer = Grant {
+        station: serde_json::from_value(grant["station"].clone()).unwrap(),
+        worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
+        endpoint,
+        generation: 1,
+        rate: 8000,
+        expires: u64::MAX,
+        downlink: 0,
+        uplink: 0,
+    }
+    .offer(&station)
+    .unwrap();
+    assert!(
+        now_ns() < expires,
+        "PCM was not offered in the setup window"
+    );
+
+    // P and T share the ordered control stream. Require silence until the
+    // absolute setup deadline, allowing for early returns from timed reads.
+    let timeout = station.read_timeout().unwrap();
+    while let Some(left) = NonZeroU64::new(expires.saturating_sub(now_ns())) {
+        station
+            .set_read_timeout(Some(Duration::from_nanos(left.get())))
+            .unwrap();
+        let error = station.read(&mut [0]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ));
+    }
+    station.set_read_timeout(timeout).unwrap();
+    assert!(now_ns() >= expires);
+    rptadv_gateway_pcm::offer_descriptor(&station, b'T', remote_text.as_fd()).unwrap();
+    drop(remote_text);
+    assert!(
+        now_ns() - before_pcm < 1_000_000_000,
+        "text missed the separate one-second descriptor exchange window"
+    );
+    assert_eq!(
+        receive(&mut station),
+        json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"refused"})
+    );
+    assert_eq!(text.read(&mut [0]).unwrap(), 0);
+    command(&mut station, json!({"op":"withdraw","grant":grant}));
+    assert_eq!(
+        receive(&mut station),
+        json!({"grant":grant,"state":"withdrawn"})
+    );
+    finish(worker, true);
+}
+
+fn attach_text(
+    station: &mut UnixStream,
+    grant: &Value,
+    endpoint: &Value,
+    expires: u64,
+    profile: &str,
+) -> (
+    UnixStream,
+    rptadv_gateway_pcm::Worker,
+    rptadv_gateway_pcm::Audio,
+) {
+    let mut response = receive(station);
+    assert_eq!(response["state"], "answered");
+    assert_eq!(response["text"], profile);
+    assert_eq!(response["events"], "asl-v2");
+    assert_eq!(response["grant"], *grant);
+    assert_eq!(response["endpoint"], *endpoint);
+    assert_eq!(response["sequence"], 1);
+    assert_eq!(response["rate"], 8000);
+    assert_eq!(response["codec"], "ulaw");
+    let offer = Grant {
+        station: serde_json::from_value(grant["station"].clone()).unwrap(),
+        worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
+        endpoint: serde_json::from_value(endpoint.clone()).unwrap(),
+        generation: 1,
+        rate: 8000,
+        expires,
+        downlink: 0,
+        uplink: 0,
+    }
+    .offer(&*station)
+    .unwrap();
+    use std::os::fd::AsFd;
+    let (text, remote_text) = UnixStream::pair().unwrap();
+    text.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    rptadv_gateway_pcm::offer_descriptor(&*station, b'T', remote_text.as_fd()).unwrap();
+    drop(remote_text);
+    response["state"] = json!("attached");
+    assert_eq!(receive(station), response);
+    let (pump, audio) = offer.confirm().unwrap();
+    (text, pump, audio)
+}
+
+fn text_request(
+    station: &mut UnixStream,
+    grant: &Value,
+    endpoint: &Value,
+    send: Option<Value>,
+    take: bool,
+) -> Value {
+    let mut body = json!({"endpoint":endpoint,"sequence":1,"receive":take});
+    if let Some(send) = send {
+        body["send"] = send;
+    }
+    command(station, json!({"grant":grant,"op":{"text":body}}));
+    let receipt = receive(station);
+    assert_eq!(receipt["grant"], *grant);
+    assert_eq!(receipt["endpoint"], *endpoint);
+    assert_eq!(receipt["sequence"], 1);
+    assert_eq!(receipt["state"], "text");
+    receipt
+}
+
 #[test]
 fn scheduled_peer_allstar_text_is_bidirectional_exact_and_opt_in() {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -760,42 +950,11 @@ fn scheduled_peer_allstar_text_is_bidirectional_exact_and_opt_in() {
     let expires = dial["op"]["dial"]["expires"].as_u64().unwrap();
     command(&mut station, dial);
     let mut peer = remote.accept();
-    let mut response = receive(&mut station);
-    assert_eq!(response["state"], "answered");
-    assert_eq!(response["text"], "asl-v1");
-    let offer = Grant {
-        station: serde_json::from_value(grant["station"].clone()).unwrap(),
-        worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
-        endpoint: serde_json::from_value(endpoint.clone()).unwrap(),
-        generation: 1,
-        rate: 8000,
-        expires,
-        downlink: 0,
-        uplink: 0,
-    }
-    .offer(&station)
-    .unwrap();
-    use std::os::fd::AsFd;
-    let (mut text, remote_text) = UnixStream::pair().unwrap();
-    text.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    rptadv_gateway_pcm::offer_descriptor(&station, b'T', remote_text.as_fd()).unwrap();
-    drop(remote_text);
-    response["state"] = json!("attached");
-    assert_eq!(receive(&mut station), response);
-    let (_pump, _audio) = offer.confirm().unwrap();
-
+    let (mut text, _pump, _audio) = attach_text(&mut station, &grant, &endpoint, expires, "asl-v1");
     let request = |station: &mut UnixStream, send: Option<Value>, take: bool| {
-        let mut body = json!({"endpoint":endpoint,"sequence":1,"receive":take});
-        if let Some(send) = send {
-            body["send"] = send;
-        }
-        command(station, json!({"grant":grant,"op":{"text":body}}));
-        let receipt = receive(station);
-        assert_eq!(receipt["grant"], grant);
-        assert_eq!(receipt["endpoint"], endpoint);
-        assert_eq!(receipt["sequence"], 1);
-        assert_eq!(receipt["state"], "text");
-        receipt
+        let reply = text_request(station, &grant, &endpoint, send, take);
+        assert!(reply.get("radio_ingress").is_none());
+        reply
     };
     let until = now_ns() + 3_000_000_000;
     let initial = b"!NEWKEY1!";
@@ -899,6 +1058,164 @@ fn scheduled_peer_allstar_text_is_bidirectional_exact_and_opt_in() {
     assert_eq!(received, payload);
     command(&mut station, json!({"grant":grant,"op":"withdraw"}));
     assert_eq!(receive(&mut station)["state"], "withdrawn");
+    finish(worker, true);
+}
+
+// A minimal loopback counterpart for the released client's interop_peer fixture.
+// The ordinary peer binding receives radio controls but has no KEY sender.
+struct RadioRemote {
+    socket: UdpSocket,
+    worker_call: u16,
+}
+
+impl RadioRemote {
+    const CALL: u16 = 5678;
+
+    fn answer(socket: UdpSocket) -> Self {
+        let peer = Self::accept(socket);
+        peer.full(1, 0, [4, 4], &[]); // ANSWER
+        peer
+    }
+
+    fn accept(socket: UdpSocket) -> Self {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bytes = [0; 1500];
+        let (n, address) = socket.recv_from(&mut bytes).unwrap();
+        assert!(address.ip().is_loopback());
+        assert!(n >= 12 && bytes[0] & 0x80 != 0);
+        assert_eq!(&bytes[10..12], &[6, 1]); // IAX NEW
+        let worker_call = u16::from_be_bytes([bytes[0], bytes[1]]) & 0x7fff;
+        assert_ne!(worker_call, 0);
+        socket.connect(address).unwrap();
+        let peer = Self {
+            socket,
+            worker_call,
+        };
+        peer.full(0, 0, [6, 7], &[9, 4, 0, 0, 0, 4]); // ACCEPT, FORMAT = ulaw
+        peer
+    }
+
+    fn full(&self, sequence: u8, timestamp: u32, kind: [u8; 2], payload: &[u8]) {
+        let mut frame = (0x8000 | Self::CALL).to_be_bytes().to_vec();
+        frame.extend_from_slice(&self.worker_call.to_be_bytes());
+        frame.extend_from_slice(&timestamp.to_be_bytes());
+        frame.extend_from_slice(&[sequence, 1]);
+        frame.extend_from_slice(&kind);
+        frame.extend_from_slice(payload);
+        assert_eq!(self.socket.send(&frame).unwrap(), frame.len());
+
+        let mut ack = [0; 1500];
+        assert!(self.socket.recv(&mut ack).unwrap() >= 12);
+        assert_eq!(&ack[9..12], &[sequence + 1, 6, 4]);
+    }
+
+    fn voice(&self, timestamp: u16, value: u8) {
+        let mut mini = [value; 164];
+        mini[..2].copy_from_slice(&Self::CALL.to_be_bytes());
+        mini[2..4].copy_from_slice(&timestamp.to_be_bytes());
+        assert_eq!(self.socket.send(&mini).unwrap(), mini.len());
+    }
+}
+
+#[tokio::test]
+async fn scheduled_radio_ingress_matches_rendered_voice_and_clears_on_explicit_unkey() {
+    use rptadv_gateway_pcm::Kind;
+
+    async fn wait_for<T>(until: u64, mut read: impl FnMut(u64) -> Option<T>) -> T {
+        loop {
+            let now = now_ns();
+            assert!(now < until, "missing radio event or PCM");
+            if let Some(value) = read(now) {
+                return value;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let (worker, mut station, grant) = start("ulaw");
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut dial = request(&grant, socket.local_addr().unwrap());
+    let profile = "asl-radio-ingress-v1";
+    dial["op"]["dial"]["events"] = json!("asl-v2");
+    dial["op"]["dial"]["text"] = json!(profile);
+    let endpoint = dial["op"]["dial"]["endpoint"].clone();
+    let expires = dial["op"]["dial"]["expires"].as_u64().unwrap();
+    command(&mut station, dial);
+    let remote = RadioRemote::answer(socket);
+    let (mut text, mut pump, mut audio) =
+        attach_text(&mut station, &grant, &endpoint, expires, profile);
+    let mut events = pump.events().unwrap();
+    let _scheduled = pump.scheduled_sender().unwrap();
+    let task = tokio::spawn(pump.run());
+    let mut snapshot = || {
+        let reply = text_request(&mut text, &grant, &endpoint, None, false);
+        reply
+            .get("radio_ingress")
+            .expect("negotiated ingress")
+            .clone()
+    };
+
+    let until = expires.min(now_ns() + 3_000_000_000);
+    remote.full(2, 980, [4, 12], &[]); // RADIO_KEY
+    let key = wait_for(until, |now| events.receive(now)).await;
+    assert_eq!(key.kind, Kind::Key(true));
+    assert!(key.expires <= expires);
+    let state = snapshot();
+    assert_eq!(state["explicit_unkey_serial"], 0);
+    assert_eq!(state["key_unkey_serial"], 0);
+    assert_eq!(state.get("voice"), Some(&Value::Null));
+    assert_eq!(state.get("tagged_through"), Some(&Value::Null));
+
+    // Only one original is outstanding. Match its sign, source coordinate
+    // and exact end cursor before sending the next, opposite-polarity Mini.
+    let mut cursor = 0;
+    let mut last_origin = 0;
+    let mut last_voice = Value::Null;
+    for (timestamp, value, sign) in [(1000, 0x80, 1.0), (1020, 0x00, -1.0)] {
+        remote.voice(timestamp, value);
+        let block = wait_for(until, |now| audio.receive(now)).await;
+        assert_eq!(block.position, cursor);
+        assert_eq!(block.samples().len(), 160);
+        assert!(block.samples().iter().all(|sample| sample * sign > 0.01));
+        assert!(block.expires <= expires);
+        let origin = block.original_rx_ns().expect("timed worker PCM");
+        assert!(origin > last_origin && origin < block.expires);
+        last_origin = origin;
+        cursor += block.samples().len() as u64;
+        let state = snapshot();
+        assert_eq!(state["key_unkey_serial"], 0);
+        assert_eq!(state["explicit_unkey_serial"], 0);
+        assert_eq!(state["tagged_through"], cursor);
+        let voice = &state["voice"];
+        assert_eq!(voice["position"], (1_u64 << 32) + u64::from(timestamp));
+        assert_eq!(voice["unkey_serial"], 0);
+        let born = voice["born_ns"].as_u64().unwrap();
+        assert!(born > last_voice["born_ns"].as_u64().unwrap_or(0) && born <= now_ns());
+        last_voice = voice.clone();
+    }
+
+    remote.full(3, 1040, [4, 13], &[]); // RADIO_UNKEY
+    let unkey = wait_for(until, |now| events.receive(now)).await;
+    assert_eq!(unkey.kind, Kind::Key(false));
+    assert!(unkey.token > key.token && unkey.expires <= expires);
+    let state = snapshot();
+    assert_eq!(state["explicit_unkey_serial"], 1);
+    assert_eq!(state.get("key_unkey_serial"), Some(&Value::Null));
+    assert_eq!(state.get("tagged_through"), Some(&Value::Null));
+    assert_eq!(state["voice"], last_voice);
+
+    command(&mut station, json!({"grant":grant,"op":"withdraw"}));
+    assert_eq!(receive(&mut station)["state"], "withdrawn");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(!audio.active(now_ns()));
     finish(worker, true);
 }
 

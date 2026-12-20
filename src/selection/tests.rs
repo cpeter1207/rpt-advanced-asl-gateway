@@ -92,3 +92,37 @@ fn an_endpoint_command_requires_an_object() {
     let bytes = serde_json::to_vec(&json!({"op":{"dial":[]},"grant":grant})).unwrap();
     assert!(grant.command(&bytes).is_none());
 }
+
+#[test]
+fn both_asl_profiles_decode_for_group_listen_and_supervised_dial() {
+    let group = Grant {
+        scope: Scope::Group {
+            listener_id: Uuid::new_v4(),
+        },
+        ..grant()
+    };
+    let account = grant();
+    for (profile, radio) in [("asl-v1", false), ("asl-radio-ingress-v1", true)] {
+        let text: crate::sideband::Profile = serde_json::from_value(json!(profile)).unwrap();
+        assert_eq!(text.radio_ingress(), radio);
+        assert_eq!(serde_json::to_value(text).unwrap(), profile);
+        let expires = rptadv_gateway_pcm::now_ns() + 4_000_000_000;
+        let listen = json!({"grant":group, "op":{"listen":{
+            "endpoint":Uuid::new_v4(), "sequence":1, "expires":expires,
+            "ticket":1, "events":"asl-v2", "lease":"shared", "text":profile
+        }}});
+        assert!(matches!(
+            group.command(&serde_json::to_vec(&listen).unwrap()),
+            Some(Action::Listen(_))
+        ));
+        let dial = json!({"grant":account, "op":{"dial":{
+            "endpoint":Uuid::new_v4(), "sequence":1, "expires":expires,
+            "destination":"716799", "address":"127.0.0.1:4569",
+            "jitter_ms":[20, 40, 100], "events":"asl-v2", "lease":"supervised", "text":profile
+        }}});
+        assert!(matches!(
+            account.command(&serde_json::to_vec(&dial).unwrap()),
+            Some(Action::Dial(_))
+        ));
+    }
+}

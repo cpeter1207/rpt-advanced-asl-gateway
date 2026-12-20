@@ -55,8 +55,20 @@ impl Answer {
     }
 }
 
-fn available(shared: bool, count: usize) -> bool {
-    count < if shared { 16 } else { 1 }
+fn available(
+    shared: bool,
+    count: usize,
+    text: Option<crate::sideband::Profile>,
+    supports_radio: bool,
+) -> bool {
+    count < (if shared { 16 } else { 1 })
+        && (!text.is_some_and(crate::sideband::Profile::radio_ingress) || supports_radio)
+}
+
+// The native probe is meaningful only for the radio profile. Check the
+// deadline after it returns, before announcing a usable peer.
+fn can_answer(radio: bool, expires: u64, probe: impl FnOnce() -> bool) -> bool {
+    (!radio || probe()) && now_ns() < expires
 }
 
 #[derive(Default)]
@@ -134,11 +146,15 @@ impl Calls {
         if let Some(ticket) = request.ticket {
             response["ticket"] = json!(ticket);
         }
-        if !available(shared, self.live.len())
-            || self
-                .current
-                .iter()
-                .any(|leg| leg.endpoint == request.endpoint)
+        if !available(
+            shared,
+            self.live.len(),
+            request.text,
+            network.supports_radio_ingress(),
+        ) || self
+            .current
+            .iter()
+            .any(|leg| leg.endpoint == request.endpoint)
         {
             return reply(control, response).await;
         }
@@ -194,12 +210,19 @@ impl Calls {
             .ok()?
             .then_some(())?;
         let playout = network.prepare_managed_playout(&mut peer, delays).ok()?;
+        let radio_ingress = request
+            .text
+            .is_some_and(crate::sideband::Profile::radio_ingress);
+        if !can_answer(radio_ingress, request.expires, || {
+            peer.supports_radio_ingress()
+        }) {
+            return reply(control, refusal).await;
+        }
         let member = Member::publish(&registry, authority, delays, playout)?;
         // Only the explicit supervised profiles may replace the setup deadline
         // with the station's live control lease. Individual PCM, event and
         // native-receipt deadlines never inherit the longer lifetime.
         let expires = if request.lease.is_some() {
-            (now_ns() < request.expires).then_some(())?;
             if !shared {
                 response["lease"] = json!("supervised");
             }
@@ -231,7 +254,7 @@ impl Calls {
             response["origin_ns"] = json!(now_ns().checked_sub(elapsed)?);
         }
         reply(control, response.clone()).await?;
-        let (mut owner, audio) = timeout(EXCHANGE, member.attach(control.as_ref(), attachment))
+        let (mut owner, mut audio) = timeout(EXCHANGE, member.attach(control.as_ref(), attachment))
             .await
             .ok()?
             .ok()?;
@@ -247,7 +270,11 @@ impl Calls {
             };
             Some((
                 channel,
-                rpt_advanced_asl_gateway::iax::text::TextPipe::new(expires),
+                if radio_ingress {
+                    owner.radio_ingress_pipe(&mut audio).ok()?
+                } else {
+                    rpt_advanced_asl_gateway::iax::text::TextPipe::new(expires)
+                },
             ))
         } else {
             None
@@ -256,7 +283,21 @@ impl Calls {
         let endpoint = request.endpoint;
         let sequence = request.sequence;
         response["state"] = json!("attached");
-        reply(control, response).await?;
+        // A supervised PCM lease outlives setup only once attachment succeeds.
+        // Consume both ordered offers before refusing this leg so the parent
+        // stream stays aligned for other calls and withdrawal.
+        let remaining = request.expires.saturating_sub(now_ns());
+        if remaining == 0 {
+            return reply(control, refusal).await;
+        }
+        timeout(
+            EXCHANGE.min(std::time::Duration::from_nanos(remaining)),
+            control.send(&response),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        (now_ns() < request.expires).then_some(())?;
         let answer = Answer(peer);
         let pump = move || async move {
             let peer = answer.into_peer();
@@ -393,7 +434,27 @@ async fn only_a_native_reply_can_complete_a_playout_edit() {
 #[cfg(test)]
 #[test]
 fn shared_listener_never_exceeds_the_owner_bound() {
-    assert!(available(true, 15));
-    assert!(!available(true, 16));
-    assert!(!available(false, 1));
+    assert!(available(true, 15, None, false));
+    assert!(!available(true, 16, None, true));
+    assert!(!available(false, 1, None, true));
+}
+
+#[cfg(test)]
+#[test]
+fn radio_profile_requires_both_observation_slots_before_call_setup() {
+    use crate::sideband::Profile::{Asl, RadioIngress};
+    assert!(available(false, 0, None, false));
+    assert!(available(false, 0, Some(Asl), false));
+    assert!(!available(false, 0, Some(RadioIngress), false));
+    assert!(!available(true, 1, Some(RadioIngress), false));
+    assert!(available(true, 1, Some(RadioIngress), true));
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_answer_skips_the_probe_and_a_failed_probe_refuses_radio() {
+    assert!(can_answer(false, u64::MAX, || panic!("legacy probe")));
+    assert!(!can_answer(true, u64::MAX, || false));
+    assert!(can_answer(true, u64::MAX, || true));
+    assert!(!can_answer(true, now_ns(), || true));
 }

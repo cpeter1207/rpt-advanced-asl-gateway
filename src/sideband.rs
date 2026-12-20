@@ -12,6 +12,14 @@ use uuid::Uuid;
 pub(crate) enum Profile {
     #[serde(rename = "asl-v1")]
     Asl,
+    #[serde(rename = "asl-radio-ingress-v1")]
+    RadioIngress,
+}
+
+impl Profile {
+    pub(crate) fn radio_ingress(self) -> bool {
+        matches!(self, Self::RadioIngress)
+    }
 }
 
 /// Framing errors here invalidate the original ordered control stream.
@@ -76,6 +84,7 @@ pub(crate) async fn serve(
             return None;
         }
         let now = now_ns();
+        pipe.check_radio_lease(now)?;
         let state = if text.send.is_none_or(|fragment| pipe.submit(now, fragment)) {
             "text"
         } else {
@@ -90,6 +99,10 @@ pub(crate) async fn serve(
         if let Some(received) = received {
             result["received"] = json!(received);
         }
+        if let Some(ingress) = pipe.radio_ingress(now) {
+            result["radio_ingress"] = json!(ingress);
+        }
+        pipe.check_radio_lease(now_ns())?;
         reply(&mut channel, result).await?;
     }
 }
@@ -163,7 +176,9 @@ mod tests {
             .send(&json!({"grant":grant,"op":{"text":{"endpoint":endpoint,"sequence":1}}}))
             .await
             .unwrap();
-        assert_eq!(client.receive().await.unwrap()["state"], "text");
+        let accepted = client.receive().await.unwrap();
+        assert_eq!(accepted["state"], "text");
+        assert!(accepted.get("radio_ingress").is_none());
         client.send(&json!({"grant":grant,"op":{"text":{"endpoint":endpoint,"sequence":1,"send":{"token":0,"expires":expires,"offset":0,"length":1,"bytes_b64":"YQ=="}}}})).await.unwrap();
         let refused = client.receive().await.unwrap();
         assert_eq!(refused["state"], "refused");

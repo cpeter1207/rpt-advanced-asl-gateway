@@ -57,6 +57,11 @@ impl Network {
         &self.client
     }
 
+    /// Check the descriptor before taking a listener offer or dialing a peer.
+    pub fn supports_radio_ingress(&self) -> bool {
+        self.executor.radio_ingress.is_some() && self.executor.radio_rendered.is_some()
+    }
+
     /// Attach an admitted socket to the sole native network executor.
     pub fn enable_listener(&self, server: &mut IaxServer) -> Result<(), IaxError> {
         server.enable_async(&self.executor)
@@ -88,6 +93,8 @@ impl Network {
         }
         let (owner, control) = crate::iax::playout::Owner::new(setter);
         peer.playout = Some(owner);
+        peer.radio_read = self.executor.radio_ingress;
+        peer.radio_rendered_read = self.executor.radio_rendered;
         Ok(control)
     }
 }
@@ -106,11 +113,28 @@ mod tests {
             i32::from(initial == 50)
         }
         let mut peer = runtime_test_peer();
-        let host = Network {
+        let mut host = Network {
             executor: Executor::playout_fixture(configure, set),
             client: peer._owner.clone(),
             jitter: std::ptr::null(),
         };
+        unsafe extern "C" fn radio(_: *mut c_void, _: *mut crate::iax::executor::RadioRaw) -> i32 {
+            0
+        }
+        unsafe extern "C" fn rendered(
+            _: *mut c_void,
+            _: *mut crate::iax::executor::RenderedRaw,
+        ) -> i32 {
+            0
+        }
+        assert!(!host.supports_radio_ingress());
+        host.executor.radio_ingress = Some(radio);
+        assert!(!host.supports_radio_ingress());
+        host.executor.radio_rendered = Some(rendered);
+        assert!(host.supports_radio_ingress());
+        host.executor.radio_ingress = None;
+        assert!(!host.supports_radio_ingress());
+        host.executor.radio_rendered = None;
         let original = Delays::new(20, 40, 100).unwrap();
         assert!(
             host.prepare_managed_playout(&mut runtime_test_peer(), original)
