@@ -344,6 +344,8 @@ impl IaxClient {
         )?;
         Ok(IaxPeer {
             playout: None,
+            radio_read: None,
+            radio_rendered_read: None,
             api: self.0.api,
             _owner: self,
             handle,
@@ -359,6 +361,8 @@ impl IaxClient {
         let handle = NonNull::new(handle).ok_or(IaxError::Operation)?;
         Ok(IaxPeer {
             playout: None,
+            radio_read: None,
+            radio_rendered_read: None,
             api: self.0.api,
             _owner: self,
             handle,
@@ -605,6 +609,8 @@ fn dial_handle(
 /// One IAX peer whose calls are serialized by its owning control/media worker.
 pub struct IaxPeer {
     pub(crate) playout: Option<playout::Owner>,
+    pub(crate) radio_read: Option<executor::RadioRead>,
+    pub(crate) radio_rendered_read: Option<executor::RenderedRead>,
     _owner: IaxClient,
     api: ClientDescriptor,
     handle: NonNull<c_void>,
@@ -704,6 +710,84 @@ impl IaxPeer {
         (unsafe { self.api.send_digit.unwrap()(self.handle.as_ptr(), digit) } == 0)
             .then_some(())
             .ok_or(IaxError::Operation)
+    }
+
+    /// Whether this exclusively owned ordinary peer offers optional ingress facts.
+    pub fn supports_radio_ingress(&mut self) -> bool {
+        self.radio_ingress().is_ok() && self.rendered_radio(None).is_ok()
+    }
+
+    fn rendered_radio(
+        &mut self,
+        frames: Option<usize>,
+    ) -> Result<Option<text::RadioVoice>, IaxError> {
+        let read = self
+            .radio_rendered_read
+            .ok_or(IaxError::IncompatibleAdapter)?;
+        let mut raw = executor::RenderedRaw {
+            struct_size: size_of::<executor::RenderedRaw>() as u32,
+            abi_version: 1,
+            position: 0,
+            age_ns: u64::MAX,
+            unkey_serial: 0,
+            frames: 0,
+        };
+        let before = rptadv_gateway_pcm::now_ns();
+        if unsafe { read(self.handle.as_ptr(), &mut raw) } != 0
+            || raw.struct_size != size_of::<executor::RenderedRaw>() as u32
+            || raw.abi_version != 1
+            || (raw.frames != 0 && frames.is_some_and(|n| raw.frames != n as u64))
+        {
+            return Err(IaxError::Operation);
+        }
+        Ok(
+            (raw.frames != 0 && raw.position != 0 && raw.age_ns != u64::MAX)
+                .then(|| before.checked_sub(raw.age_ns))
+                .flatten()
+                .map(|born_ns| text::RadioVoice {
+                    position: raw.position,
+                    born_ns,
+                    unkey_serial: raw.unkey_serial,
+                }),
+        )
+    }
+
+    pub(crate) fn radio_ingress(&mut self) -> Result<text::RadioIngress, IaxError> {
+        let read = self.radio_read.ok_or(IaxError::IncompatibleAdapter)?;
+        let mut raw = executor::RadioRaw {
+            struct_size: size_of::<executor::RadioRaw>() as u32,
+            abi_version: 1,
+            explicit_unkey_serial: 0,
+            voice_position: 0,
+            voice_age_ns: u64::MAX,
+            voice_unkey_serial: 0,
+            key_unkey_serial: u64::MAX,
+        };
+        // Sample before acquiring the native age; subtracting it cannot make
+        // the original kernel receipt younger on the shared monotonic clock.
+        let now = rptadv_gateway_pcm::now_ns();
+        if unsafe { read(self.handle.as_ptr(), &mut raw) } != 0
+            || raw.struct_size != size_of::<executor::RadioRaw>() as u32
+            || raw.abi_version != 1
+            || raw.voice_unkey_serial > raw.explicit_unkey_serial
+            || (raw.key_unkey_serial != u64::MAX
+                && raw.key_unkey_serial != raw.explicit_unkey_serial)
+        {
+            return Err(IaxError::Operation);
+        }
+        Ok(text::RadioIngress {
+            explicit_unkey_serial: raw.explicit_unkey_serial,
+            key_unkey_serial: (raw.key_unkey_serial != u64::MAX).then_some(raw.key_unkey_serial),
+            tagged_through: None,
+            voice: (raw.voice_position != 0 && raw.voice_age_ns != u64::MAX)
+                .then(|| now.checked_sub(raw.voice_age_ns))
+                .flatten()
+                .map(|born_ns| text::RadioVoice {
+                    position: raw.voice_position,
+                    born_ns,
+                    unkey_serial: raw.voice_unkey_serial,
+                }),
+        })
     }
 
     /// Poll once without blocking and copy one event into the caller's buffers.
@@ -839,6 +923,8 @@ pub(crate) mod tests {
         api.destroy = Some(destroy);
         IaxPeer {
             playout: None,
+            radio_read: None,
+            radio_rendered_read: None,
             _owner: fixture_client(api),
             api,
             handle: NonNull::dangling(),
@@ -1473,6 +1559,8 @@ pub(crate) mod tests {
         let api = descriptor();
         let mut peer = IaxPeer {
             playout: None,
+            radio_read: None,
+            radio_rendered_read: None,
             _owner: fixture_client(api),
             api,
             handle: NonNull::new(std::ptr::dangling_mut::<c_void>()).unwrap(),
@@ -1599,6 +1687,8 @@ pub(crate) mod tests {
         api.poll = Some(failed_poll);
         let mut peer = IaxPeer {
             playout: None,
+            radio_read: None,
+            radio_rendered_read: None,
             _owner: fixture_client(api),
             api,
             handle: NonNull::new(std::ptr::dangling_mut::<c_void>()).unwrap(),

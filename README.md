@@ -186,7 +186,8 @@ and credentials. A new call needs a fresh connection and grant.
 
 Set `"lease":"supervised"` to permit an ongoing managed link. The
 absolute deadline then limits setup, and both the answered and attached
-replies must repeat the lease. In this profile the descriptor's expiry
+replies must repeat the lease. A valid descriptor that completes setup
+too late results in refusal of that leg. In this profile the descriptor's expiry
 field uses the maximum unsigned 64-bit value to indicate ownership by
 the live control connection. Each side still enforces individual media
 deadlines. A station observation every five seconds keeps the call live.
@@ -297,6 +298,24 @@ For a scheduled call that needs the existing AllStarLink text protocol,
 include `"text":"asl-v1"` in the dial or listen request. Require the
 same value on both the answered and attached receipts. An audio-only
 or ordinary event client need not negotiate this profile.
+
+To observe ordinary radio activity, request `"text":"asl-radio-ingress-v1"`
+instead and require the same profile on both receipts. This profile uses
+the same authenticated text descriptor. It needs both radio operations
+from the IAX2 alpha17 provider. The Debian package requires at least
+that version. If either operation is unavailable the worker refuses this
+profile before placing or accepting a call. The station decides whether
+to authorize transmission.
+
+Once the worker has a native observation, text replies include
+`radio_ingress`. Its `explicit_unkey_serial` advances on each explicit
+release. The optional `key_unkey_serial` identifies the release count at
+the latest key. The optional `voice` contains the advancing source
+`position`, its monotonic receipt time `born_ns` and its admission
+`unkey_serial`. The optional `tagged_through` is the exclusive sample
+cursor for the current keyed audio. Queued audio can be older than the
+latest voice observation. Use its own receipt time and cursor, and keep
+the existing lease and sample deadlines.
 
 After the PCM descriptor, and before waiting for the attached receipt,
 pass one end of a Unix STREAM socketpair with ancillary marker `T`.

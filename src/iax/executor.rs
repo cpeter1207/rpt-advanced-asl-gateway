@@ -10,6 +10,26 @@ pub type Step = unsafe extern "C" fn(*mut c_void) -> i32;
 
 type Descriptor = crate::abi::rptadv_iax2_async_descriptor_v1;
 
+// Derive the wire layouts from the signed SDK. Older runtime descriptors
+// need not contain either complete optional slot.
+pub(crate) use crate::abi::{
+    rptadv_iax2_radio_ingress_v1 as RadioRaw, rptadv_iax2_radio_rendered_v1 as RenderedRaw,
+};
+pub(crate) type RadioRead = unsafe extern "C" fn(*mut c_void, *mut RadioRaw) -> i32;
+pub(crate) type RenderedRead = unsafe extern "C" fn(*mut c_void, *mut RenderedRaw) -> i32;
+
+unsafe fn optional_slot<T: Copy>(pointer: *const c_void, size: u32, offset: usize) -> Option<T> {
+    ((size as usize) >= offset + std::mem::size_of::<Option<T>>())
+        .then(|| unsafe {
+            pointer
+                .cast::<u8>()
+                .add(offset)
+                .cast::<Option<T>>()
+                .read_unaligned()
+        })
+        .flatten()
+}
+
 /// Validation, startup or attachment failure.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -25,6 +45,8 @@ pub enum Error {
 pub struct Executor {
     api: Descriptor,
     pub(crate) ordinary: Option<super::playout::Set>,
+    pub(crate) radio_ingress: Option<RadioRead>,
+    pub(crate) radio_rendered: Option<RenderedRead>,
     runtime: NonNull<c_void>,
 }
 // The capability explicitly permits concurrent registration/stop, never concurrent
@@ -83,22 +105,29 @@ impl Executor {
     /// until this owner and all its registrations are destroyed.
     pub unsafe fn new(pointer: *const c_void) -> Result<Self, Error> {
         let api = unsafe { checked_descriptor(pointer) }?;
-        // An old descriptor can end at either supported prefix. Read exactly the one
-        // optional slot from Task 69's ABI-1 suffix when its complete extent exists.
-        let offset = std::mem::offset_of!(Descriptor, peer_set_private_jitter)
-            + std::mem::size_of_val(&api.peer_set_private_jitter);
-        let ordinary =
-            if api.struct_size as usize >= offset + size_of::<Option<super::playout::Set>>() {
-                unsafe {
-                    pointer
-                        .cast::<u8>()
-                        .add(offset)
-                        .cast::<Option<super::playout::Set>>()
-                        .read_unaligned()
-                }
-            } else {
-                None
-            };
+        // SAFETY: read each optional function only within the advertised
+        // length of the checked descriptor, at the offset from the SDK.
+        let ordinary = unsafe {
+            optional_slot(
+                pointer,
+                api.struct_size,
+                std::mem::offset_of!(Descriptor, peer_set_ordinary_jitter),
+            )
+        };
+        let radio_ingress = unsafe {
+            optional_slot(
+                pointer,
+                api.struct_size,
+                std::mem::offset_of!(Descriptor, peer_radio_ingress),
+            )
+        };
+        let radio_rendered = unsafe {
+            optional_slot(
+                pointer,
+                api.struct_size,
+                std::mem::offset_of!(Descriptor, peer_radio_rendered),
+            )
+        };
         let mut runtime = ptr::null_mut();
         if unsafe { api.runtime_create.unwrap()(&mut runtime) } != 0 {
             return Err(Error::Initialize);
@@ -106,6 +135,8 @@ impl Executor {
         Ok(Self {
             api,
             ordinary,
+            radio_ingress,
+            radio_rendered,
             runtime: NonNull::new(runtime).ok_or(Error::Initialize)?,
         })
     }

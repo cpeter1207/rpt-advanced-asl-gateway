@@ -8,7 +8,7 @@ test "$(dpkg-deb -f "$package" Architecture)" = "$(dpkg --print-architecture)"
 deps=$(dpkg-deb -f "$package" Depends)
 for dependency in \
     'librptadv-jitter-adapter1 (>= 0.1.0~alpha30-1)' \
-    'librptadv-iax2-client2 (>= 0.1.0~alpha16)' \
+    'librptadv-iax2-client2 (>= 0.1.0~alpha17)' \
     'librptadv-codec-g7111 (>= 0.1.0~alpha2)' \
     'librptadv-codec-pcm1 (>= 0.1.0~alpha2)' \
     'librptadv-codec-gsm1 (>= 0.1.0~alpha2)' \

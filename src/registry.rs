@@ -289,6 +289,14 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Bind the authenticated text observer to this endpoint's audio pair.
+    pub fn radio_ingress_pipe(
+        &mut self,
+        audio: &mut Audio,
+    ) -> io::Result<Arc<crate::iax::text::TextPipe>> {
+        crate::iax::text::TextPipe::with_radio_ingress(&mut self.worker, audio)
+    }
+
     /// Accept only the negotiated source-timed profile on station egress.
     pub fn scheduled_receiver(&mut self) -> io::Result<rptadv_gateway_pcm::ScheduledReceiver> {
         self.worker.scheduled_receiver()

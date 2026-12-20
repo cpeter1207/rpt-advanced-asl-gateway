@@ -235,3 +235,19 @@ impl Executor {
         executor
     }
 }
+
+#[test]
+fn optional_radio_ingress_access_does_not_read_a_truncated_slot() {
+    unsafe extern "C" fn radio(_: *mut c_void, _: *mut RadioRaw) -> i32 {
+        0
+    }
+
+    let slot = Some(radio as RadioRead);
+    let pointer = ptr::from_ref(&slot).cast();
+    let complete = size_of::<Option<RadioRead>>() as u32;
+    assert!(unsafe { optional_slot::<RadioRead>(pointer, complete - 1, 0) }.is_none());
+    assert!(
+        unsafe { optional_slot::<RadioRead>(pointer, complete, 0) }
+            .is_some_and(|copied| std::ptr::fn_addr_eq(copied, radio as RadioRead))
+    );
+}
