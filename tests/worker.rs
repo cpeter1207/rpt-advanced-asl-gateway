@@ -5,6 +5,8 @@ mod dial;
 mod group;
 #[path = "worker/registration.rs"]
 mod registration;
+#[path = "worker/watchdog.rs"]
+mod watchdog;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nix::unistd::{Uid, User};
 use serde_json::{Value, json};
@@ -22,13 +24,22 @@ fn launch(peer: &str) -> (Child, UnixStream) {
 }
 
 fn launch_with_role(peer: &str, role: &[&str]) -> (Child, UnixStream) {
+    launch_notifying(peer, role, None)
+}
+
+fn launch_notifying(peer: &str, role: &[&str], notify: Option<&str>) -> (Child, UnixStream) {
     let (station, endpoint) = UnixStream::pair().unwrap();
     station
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
     let executable = std::env::var_os("ASL_WORKER_UNDER_TEST")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_rpt-advanced-asl-gateway").into());
-    let child = Command::new(executable)
+    let mut cmd = Command::new(executable);
+    cmd.env_remove("NOTIFY_SOCKET");
+    if let Some(path) = notify {
+        cmd.env("NOTIFY_SOCKET", path);
+    }
+    let child = cmd
         .args([peer, &std::env::var("RPT_ADVANCED_LIBDIR").unwrap()])
         .args(role)
         .stdin(OwnedFd::from(endpoint))
@@ -65,7 +76,11 @@ fn negotiate() -> (Child, UnixStream, Value) {
 }
 
 fn negotiate_with_role(role: &[&str]) -> (Child, UnixStream, Value) {
-    let (worker, mut station) = launch_with_role(&current_user(), role);
+    negotiate_notifying(role, None)
+}
+
+fn negotiate_notifying(role: &[&str], notify: Option<&str>) -> (Child, UnixStream, Value) {
+    let (worker, mut station) = launch_notifying(&current_user(), role, notify);
     send(&mut station, br#"{"versions":[1]}"#);
     assert_eq!(receive(&mut station), json!({"version":1}));
     let welcome = receive(&mut station);

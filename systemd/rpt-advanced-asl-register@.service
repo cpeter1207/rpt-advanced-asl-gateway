@@ -2,7 +2,12 @@
 Description=RPT Advanced AllStarLink HTTPS registration worker
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=75s
+WatchdogSec=20s
+TimeoutAbortSec=2s
+TimeoutStopSec=3s
 StandardInput=socket
 StandardOutput=null
 StandardError=journal

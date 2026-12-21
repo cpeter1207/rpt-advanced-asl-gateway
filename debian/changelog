@@ -1,3 +1,11 @@
+rpt-advanced-asl-gateway (0.1.0~alpha5-1) trixie; urgency=medium
+
+  * Supervise the listener, outbound dial and registration workers with
+    systemd readiness and watchdog notifications from the control loop.
+    Preserve station authorization, command deadlines and the PCM ABI.
+
+ -- Codex <codex@localhost>  Mon, 21 Dec 2026 03:55:00 +0000
+
 rpt-advanced-asl-gateway (0.1.0~alpha4-1) trixie; urgency=medium
 
   * Add the optional ASL radio ingress profile to scheduled dial and

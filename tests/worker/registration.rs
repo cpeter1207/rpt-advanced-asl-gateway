@@ -4,7 +4,7 @@ use std::{net::TcpListener, time::Instant};
 
 const ROLE: &[&str] = &["--register-only"];
 
-fn registration(grant: &Value, port: u16) -> Value {
+pub(super) fn registration(grant: &Value, port: u16) -> Value {
     let mut row = prepare(grant, port);
     row["op"] = json!("prepare_registration");
     row["account"]["codecs"] = json!([]);
