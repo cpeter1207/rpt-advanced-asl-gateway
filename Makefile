@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := all
 PACKAGE := rpt-advanced-asl-gateway
-PACKAGE_VERSION ?= 0.1.0-alpha4
+PACKAGE_VERSION ?= 0.1.0-alpha5
 SOURCE := $(PACKAGE)-$(PACKAGE_VERSION)
 MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 CARGO_TARGET_DIR ?= $(CURDIR)/target

@@ -22,7 +22,7 @@ use std::{
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
     process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use uuid::Uuid;
@@ -30,6 +30,44 @@ use uuid::Uuid;
 type Control = Channel<8192>;
 const EXCHANGE: Duration = Duration::from_secs(1);
 const RENEWAL: Duration = Duration::from_secs(15);
+
+/// Send from the control task itself. A stalled or stopped worker must
+/// never have a separate timer still claiming progress on its behalf.
+fn watchdog(starting: bool) -> std::io::Result<()> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    };
+    let Some(path) = env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let target = match path.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(path)?,
+    };
+    let message: &[u8] = if starting {
+        b"READY=1\nWATCHDOG=1"
+    } else {
+        b"WATCHDOG=1"
+    };
+    let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    socket.send_to_addr(message, &target)?;
+    Ok(())
+}
+
+// A poll of the UDP listener alone is never a heartbeat. Bound the
+// notification rate even when a station is accepting many short calls.
+fn progress(last: &mut Option<Instant>) {
+    if last.is_none_or(|time| time.elapsed() >= Duration::from_secs(1)) {
+        // PID 1 owns the deadline. A missed ping must not discard a station reply.
+        let _ = watchdog(false);
+        *last = Some(Instant::now());
+    }
+}
 
 // The single driver remains available while a listener is inside the
 // synchronous IAX authorization callback. Shared calls use independent pumps.
@@ -70,6 +108,7 @@ async fn run() -> Option<()> {
         json!({"grant":selection.grant,"state":"prepared"}),
     )
     .await?;
+    watchdog(true).ok()?;
     let action = timeout(RENEWAL, command(&mut control, &selection.grant))
         .await
         .ok()??;
@@ -88,6 +127,8 @@ async fn run() -> Option<()> {
     };
     // Fence late results immediately. The credential-free system lookup
     // cannot hold the UDP socket or an unbounded worker during withdrawal.
+    // Retirement has its own bounded wait. Always release the selected resources.
+    let _ = watchdog(false);
     timeout(Duration::from_secs(16), withdraw(selection))
         .await
         .ok()?;
@@ -171,8 +212,10 @@ async fn active(control: &mut Control, selection: &Selection) -> Option<()> {
 /// No network adapter or codec is loaded for this role.
 async fn register(control: &mut Control, selection: &mut Selection) -> Option<Value> {
     selection.registrar.as_mut()?.start().ok()?;
+    let mut last = None;
     loop {
         active(control, selection).await?;
+        progress(&mut last);
         match timeout(RENEWAL, command(control, &selection.grant))
             .await
             .ok()??
@@ -192,14 +235,17 @@ async fn lease(
     calls: &mut dial::Calls,
 ) -> Option<Value> {
     let mut report = true;
+    let mut last = None;
     loop {
         if report {
             active(control, selection).await?;
         }
-        report = match timeout(RENEWAL, observe(control, &selection.grant, listeners))
+        progress(&mut last);
+        let action = timeout(RENEWAL, observe(control, &selection.grant, listeners))
             .await
-            .ok()??
-        {
+            .ok()??;
+        progress(&mut last);
+        report = match action {
             Action::Withdraw => return Some(withdrawn(&selection.grant)),
             Action::Activate => return None,
             Action::Observe => true,

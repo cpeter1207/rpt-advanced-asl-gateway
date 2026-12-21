@@ -5,6 +5,15 @@ root=$1
 name=rpt-advanced-asl-gateway
 multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
 unit=$root/usr/lib/systemd/system/$name
+for role in gateway dial register; do
+    service=$root/usr/lib/systemd/system/rpt-advanced-asl-$role@.service
+    grep -Fx 'Type=notify' "$service"
+    grep -Fx 'NotifyAccess=main' "$service"
+    grep -Fx 'TimeoutStartSec=75s' "$service"
+    grep -Fx 'WatchdogSec=20s' "$service"
+    grep -Fx 'TimeoutAbortSec=2s' "$service"
+    grep -Fx 'TimeoutStopSec=3s' "$service"
+done
 test -x "$root/usr/libexec/$name"
 test -f "$unit.socket"
 test -f "$unit@.service"

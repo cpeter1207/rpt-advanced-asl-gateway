@@ -30,6 +30,21 @@ and jitter client use the immutable public controller revision in
 `Cargo.toml`. Keep these shared sources aligned when rebasing and replace
 the local workspace copies with published dependencies when available.
 
+## Worker supervision
+
+The listener, outbound call and HTTPS registration workers notify systemd
+after authenticating the station and returning the prepared receipt. This
+leaves the selection dormant until the station activates it. Only the main
+control loop sends watchdog notifications. A stopped worker or a blocked
+control loop cannot extend its lifetime through background audio or UDP
+activity. The existing 15-second command lease and one-second exchange
+limit still apply.
+
+The watchdog expires after 20 seconds. Systemd allows two seconds for
+abort handling. Each worker owns one accepted socket. Its replacement
+requires a new connection and fresh authorization from the station.
+Systemd never replays a call, grant or selection.
+
 ## Local control protocol
 
 The inactive systemd socket accepts a single Unix stream from the station
